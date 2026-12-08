@@ -1,0 +1,9 @@
+{
+  "name": "e2e-shopify-template",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "build": "node -e \"require('fs').mkdirSync('build',{recursive:true});require('fs').writeFileSync('build/built.txt','template-build')\"",
+    "docker-start": "node server.js"
+  }
+}

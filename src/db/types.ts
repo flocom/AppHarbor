@@ -152,6 +152,8 @@ export interface DeployedAppsTable {
   auto_deploy: Generated<boolean>;
   wants_database: Generated<boolean>;
   wants_redis: Generated<boolean>;
+  /** Migration 0004: opt-out of the read-only root filesystem. */
+  writable_rootfs: Generated<boolean>;
   status: Generated<DeployedAppStatus>;
   current_deployment_id: string | null;
   last_seen_sha: string | null;
@@ -205,6 +207,14 @@ export interface AppDatabasesTable {
   created_at: Generated<Date>;
 }
 
+/** Migration 0004. Password encrypted with AAD "appredis:<app_id>". */
+export interface AppRedisUsersTable {
+  app_id: string;
+  username: string;
+  password_encrypted: string;
+  created_at: Generated<Date>;
+}
+
 export interface AdminUsersTable {
   id: Generated<string>;
   email: string;
@@ -248,7 +258,7 @@ export type PlatformJobStatus = 'queued' | 'running' | 'done' | 'failed' | 'canc
 export interface PlatformJobsTable {
   id: Generated<string>;
   kind: PlatformJobKind;
-  payload: Generated<Json>;
+  payload: Json; // Json already makes the column optional on insert (DB default {})
   status: Generated<PlatformJobStatus>;
   requested_by: string;
   created_at: Generated<Date>;
@@ -278,6 +288,7 @@ export interface Database {
   deployments: DeploymentsTable;
   deployment_logs: DeploymentLogsTable;
   app_databases: AppDatabasesTable;
+  app_redis_users: AppRedisUsersTable;
   admin_users: AdminUsersTable;
   admin_passkeys: AdminPasskeysTable;
   admin_sessions: AdminSessionsTable;

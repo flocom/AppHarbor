@@ -196,6 +196,19 @@ run_budget() {
   fi
 }
 
+# --- AppHarbor deployer (owned by the deployer; keep this block minimal) -------------------
+# Services of the platform component "deployer" (a platform_update job may list it in
+# `components`). They are rolled like the worker: recreate, then wait for the healthcheck.
+# docker-guard first: the deployer only talks to Docker through it.
+DEPLOYER_SERVICES=(docker-guard deployer)
+
+# Graceful reload of the proxy configuration (Caddy admin API on its UNIX socket). The deployer
+# reloads the same way after each deploy (it rewrites the generated apps file first).
+caddy_reload() {
+  dc exec -T proxy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+}
+# --- end AppHarbor deployer ------------------------------------------------------------------
+
 recreate() {
   log "recreating $1"
   dc up -d --no-deps --force-recreate "$1"
@@ -420,7 +433,7 @@ main() {
 
   # What changed?
   local svc cid todo=() proxy_recreate=0 caddy_reload=0 budget_rerun=0 reasons=()
-  for svc in app-host-blue app-host-green worker; do
+  for svc in app-host-blue app-host-green worker "${DEPLOYER_SERVICES[@]}"; do # deployer: see DEPLOYER_SERVICES
     cid=$(container_of "$svc")
     if [[ $FORCE == 1 ]]; then
       todo+=("$svc")
@@ -488,7 +501,7 @@ main() {
     wait_healthy proxy 60 || die "proxy is not healthy after recreation: docker compose logs proxy"
   elif [[ $caddy_reload == 1 ]]; then
     log "Caddyfile changed: graceful reload"
-    if ! dc exec -T proxy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile; then
+    if ! caddy_reload; then
       die "caddy reload failed (invalid Caddyfile?); the proxy keeps running the previous config"
     fi
   fi

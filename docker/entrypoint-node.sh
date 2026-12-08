@@ -3,6 +3,8 @@
 #
 #   entrypoint-node.sh server   -> node --max-old-space-size=$APP_HOST_MAX_OLD_SPACE_MB dist/server.js
 #   entrypoint-node.sh worker   -> node --max-old-space-size=$WORKER_MAX_OLD_SPACE_MB   dist/worker.js
+#   entrypoint-node.sh deployer -> node --max-old-space-size=$DEPLOYER_MAX_OLD_SPACE_MB dist/cli/deployer.js
+#   entrypoint-node.sh docker-guard -> node --max-old-space-size=64 dist/cli/docker-guard.js
 #   entrypoint-node.sh <cmd...> -> exec <cmd...> unchanged (e.g. `node dist/cli/migrate.js`)
 #
 # Reads the resource budget computed by the one-shot `budget` container from
@@ -44,6 +46,7 @@ fi
 
 APP_HOST_MAX_OLD_SPACE_MB=$(int_or "${APP_HOST_MAX_OLD_SPACE_MB:-}" 384)
 WORKER_MAX_OLD_SPACE_MB=$(int_or "${WORKER_MAX_OLD_SPACE_MB:-}" 256)
+DEPLOYER_MAX_OLD_SPACE_MB=$(int_or "${DEPLOYER_MAX_OLD_SPACE_MB:-}" 256)
 PG_POOL_MAX=$(int_or "${PG_POOL_MAX:-}" 5)
 UV_THREADPOOL_SIZE=$(int_or "${UV_THREADPOOL_SIZE:-}" 4)
 APP_HOST_WORKERS=$(int_or "${APP_HOST_WORKERS:-}" 1)
@@ -53,6 +56,8 @@ export PG_POOL_MAX UV_THREADPOOL_SIZE APP_HOST_WORKERS BUDGET_CPU
 case $ROLE in
   server) heap=$APP_HOST_MAX_OLD_SPACE_MB script=dist/server.js ;;
   worker) heap=$WORKER_MAX_OLD_SPACE_MB script=dist/worker.js ;;
+  deployer) heap=$DEPLOYER_MAX_OLD_SPACE_MB script=dist/cli/deployer.js ;;
+  docker-guard) heap=64 script=dist/cli/docker-guard.js ;;
   *) exec "$@" ;;
 esac
 
