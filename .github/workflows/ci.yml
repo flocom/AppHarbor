@@ -5,6 +5,9 @@
 #   * changes that only touch docs (*.md, LICENSE, docs/) trigger nothing
 #   * the multi-arch image (slow: arm64 is emulated) is built only for the default branch and
 #     v* tags, after the tests pass; a v* tag reuses the tests already run on its commit
+#   * weekly (Monday): dependencies are updated within their semver ranges (only versions
+#     published at least 7 days ago), tested in the same run, committed straight to main (no
+#     branch, no pull request) and the image is rebuilt so it also gets the latest OS patches
 # Servers pick the image up with scripts/auto-update.sh (see README "Automatic updates").
 #
 # Image: ghcr.io/<owner>/appharbor (lowercased)
@@ -38,6 +41,8 @@ jobs:
     if: github.ref_type != 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      deps_changed: ${{ steps.deps.outputs.changed }}
     services:
       # Same database / credentials as docker-compose.test.yml.
       postgres:
@@ -70,6 +75,19 @@ jobs:
 
       - run: npm ci
 
+      # Weekly run only: update dependencies, then everything below tests the updated tree.
+      - name: Update dependencies (weekly)
+        id: deps
+        if: github.event_name == 'schedule'
+        run: |
+          npm update --before="$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)"
+          if git diff --quiet -- package.json package-lock.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            git diff --stat -- package.json package-lock.json
+          fi
+
       - name: Lint
         run: npm run lint
 
@@ -100,13 +118,49 @@ jobs:
           bash -n scripts/*.sh
           shellcheck scripts/*.sh
 
+      - name: Keep updated dependency files
+        if: steps.deps.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: deps
+          path: |
+            package.json
+            package-lock.json
+          retention-days: 1
+
+  # Weekly run only: commit the tested dependency update directly to main.
+  commit-deps:
+    name: Commit dependency update
+    needs: test
+    if: needs.test.outputs.deps_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.push.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: deps
+      - id: push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json package-lock.json
+          git commit -m "chore(deps): weekly dependency update (tested)"
+          git push origin HEAD:${{ github.ref_name }}
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   image:
     name: Build and push image
-    needs: test
+    needs: [test, commit-deps]
     # Only what a server can deploy: the default branch and release tags.
     if: >-
       !cancelled() &&
       (needs.test.result == 'success' || (needs.test.result == 'skipped' && github.ref_type == 'tag')) &&
+      needs.commit-deps.result != 'failure' &&
       (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -116,6 +170,9 @@ jobs:
       id-token: write # keyless cosign signature (Sigstore), verified by scripts/auto-update.sh
     steps:
       - uses: actions/checkout@v5
+        with:
+          # Weekly run: build the dependency-update commit that was just pushed.
+          ref: ${{ needs.commit-deps.outputs.sha || github.sha }}
 
       - name: Image name (lowercase)
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/appharbor" >> "$GITHUB_ENV"
@@ -133,6 +190,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
+          context: git # tags from the checked-out commit (the weekly update commit when there is one)
           images: ${{ env.IMAGE }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
@@ -144,7 +202,7 @@ jobs:
             org.opencontainers.image.title=appharbor
             org.opencontainers.image.description=Shopify App Host (app-host, worker, budget)
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ needs.commit-deps.outputs.sha || github.sha }}
 
       - id: build
         uses: docker/build-push-action@v6
