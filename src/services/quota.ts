@@ -87,25 +87,36 @@ export async function enforceQuota(
     updatedAt: now.toISOString(),
   };
 
-  if (useMetafield && row.installed) {
-    let shopGid = row.shop_gid;
-    if (!shopGid) shopGid = (await refreshSubscription(ctx, app, shop)).shopGid;
-    if (ev.blocked && (!prev.metafieldWritten || prev.reason !== ev.reason || prev.until !== ev.until)) {
-      await writeQuotaMetafield(ctx, app, shop, shopGid, ev, planKey);
-      next.metafieldWritten = true;
-    } else if (!ev.blocked && prev.metafieldWritten) {
-      await deleteQuotaMetafield(ctx, app, shop, shopGid);
-      next.metafieldWritten = false;
-    }
-  }
-
-  // Fast flag for the storefront usage endpoint.
+  // 1) Fast flag for the storefront usage endpoint — set first so that an Admin API failure
+  //    below can never leave an over-quota shop unblocked (or an upgraded shop blocked).
   if (ev.blocked) {
     const ttl = ev.until ? Math.max(60, Math.ceil((new Date(ev.until).getTime() - now.getTime()) / 1000)) : 0;
     if (ttl) await ctx.redis.set(blockedKey(slug, shop), ev.reason ?? '1', 'EX', ttl);
     else await ctx.redis.set(blockedKey(slug, shop), ev.reason ?? '1');
   } else {
     await ctx.redis.del(blockedKey(slug, shop));
+  }
+
+  // 2) Metafield convergence, isolated: a failure is recorded and retried on the next run.
+  let metafieldError: unknown;
+  if (useMetafield && row.installed) {
+    try {
+      let shopGid = row.shop_gid;
+      if (!shopGid) shopGid = (await refreshSubscription(ctx, app, shop)).shopGid;
+      if (ev.blocked && (!prev.metafieldWritten || prev.reason !== ev.reason || prev.until !== ev.until)) {
+        await writeQuotaMetafield(ctx, app, shop, shopGid, ev, planKey);
+        next.metafieldWritten = true;
+      } else if (!ev.blocked && prev.metafieldWritten) {
+        await deleteQuotaMetafield(ctx, app, shop, shopGid);
+        next.metafieldWritten = false;
+      }
+    } catch (e) {
+      metafieldError = e;
+      // Unknown state on Shopify's side: keep "written" when blocked so we retry the write
+      // only if reason/until change; when unblocked keep true so the delete is retried.
+      next.metafieldWritten = ev.blocked ? false : true;
+      log.error({ err: (e as Error).message }, 'quota metafield update failed; will retry');
+    }
   }
 
   const changed =
@@ -135,5 +146,6 @@ export async function enforceQuota(
     }
     log.info({ quota: next }, 'quota state changed');
   }
+  if (metafieldError) throw metafieldError;
   return { state: next, changed };
 }

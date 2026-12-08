@@ -94,6 +94,8 @@ export interface WebhookEventsTable {
   last_error: string | null;
   received_at: Timestamp;
   processed_at: NullableTimestamp;
+  triggered_at: NullableTimestamp;
+  claimed_at: NullableTimestamp;
 }
 
 export interface GdprRequestsTable {

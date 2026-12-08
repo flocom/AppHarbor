@@ -141,7 +141,8 @@ export async function consolidateUsage(ctx: Ctx, days: string[]): Promise<{ rows
       rows += values.length;
       const month = day.slice(0, 7);
       const set = months.get(month) ?? new Set<string>();
-      chunk.forEach((m) => set.add(m));
+      // Only members that actually had usage (never resurrect rows for purged shops).
+      values.forEach((v) => set.add(`${v.app_slug}|${v.shop_domain}|${v.metric}`));
       months.set(month, set);
     }
   }
@@ -154,6 +155,7 @@ export async function consolidateUsage(ctx: Ctx, days: string[]): Promise<{ rows
         FROM usage_daily
         WHERE app_slug = ${slug} AND shop_domain = ${shop} AND metric = ${metric}
           AND day >= ${month + '-01'}::date AND day < (${month + '-01'}::date + interval '1 month')
+        HAVING count(*) > 0
         ON CONFLICT (app_slug, shop_domain, metric, period)
         DO UPDATE SET value = GREATEST(usage_monthly.value, excluded.value), updated_at = now()
       `.execute(ctx.db);

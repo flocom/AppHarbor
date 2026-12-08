@@ -30,12 +30,14 @@ export function buildHttpApp(ctx: Ctx) {
       await sql`select 1`.execute(ctx.db);
       checks.postgres = 'ok';
     } catch (e) {
-      checks.postgres = (e as Error).message;
+      checks.postgres = 'error';
+      c.get('log').error({ err: (e as Error).message }, 'readiness: postgres unreachable');
     }
     try {
       checks.redis = (await ctx.redis.ping()) === 'PONG' ? 'ok' : 'unexpected';
     } catch (e) {
-      checks.redis = (e as Error).message;
+      checks.redis = 'error';
+      c.get('log').error({ err: (e as Error).message }, 'readiness: redis unreachable');
     }
     const ok = Object.values(checks).every((v) => v === 'ok');
     return c.json({ ok, checks, apps: ctx.registry.all().length }, ok ? 200 : 503);

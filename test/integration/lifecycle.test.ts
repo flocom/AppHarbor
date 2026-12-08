@@ -112,6 +112,28 @@ describe('install / uninstall / GDPR purge', () => {
     expect(r.status).toBe(400); // header/body shop mismatch
   });
 
+  it('ignores an app/uninstalled triggered before the current install (late retry)', async () => {
+    const r = await t.webhook(
+      'app/uninstalled',
+      { id: 1, myshopify_domain: SHOP },
+      { triggeredAt: '2026-12-07T00:00:00Z' },
+    );
+    expect(r.status).toBe(200);
+    await settle(t.ctx);
+    const row = await t.ctx.db
+      .selectFrom('shops')
+      .selectAll()
+      .where('shop_domain', '=', SHOP)
+      .executeTakeFirstOrThrow();
+    expect(row.installed).toBe(true);
+    expect(row.access_token_enc).not.toBeNull();
+  });
+
+  it('readyz does not leak infrastructure error messages', async () => {
+    const body = (await (await t.http.request('/readyz')).json()) as { checks: Record<string, string> };
+    expect(Object.values(body.checks).every((v) => v === 'ok' || v === 'error')).toBe(true);
+  });
+
   it('app/uninstalled deletes tokens immediately; shop/redact purges data', async () => {
     // some usage first
     await t.http.request(t.proxyUrl('/usage'), {

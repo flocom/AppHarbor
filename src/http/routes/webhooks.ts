@@ -10,6 +10,9 @@ import { processWebhookEvent, storeWebhookEvent } from '../../services/webhooks.
  * X-Shopify-Event-Id, persisted, acknowledged with 200 immediately, processed in background
  * (and retried by the worker if this process dies or the handler fails).
  */
+/** Shopify retries failed deliveries for up to 48h; anything older is refused. */
+const MAX_DELIVERY_AGE_MS = 72 * 3600_000;
+
 export function webhookRoutes(ctx: Ctx) {
   const r = new Hono<HonoEnv>();
   r.post('/', async (c) => {
@@ -23,6 +26,19 @@ export function webhookRoutes(ctx: Ctx) {
     const shop = c.req.header('x-shopify-shop-domain') ?? '';
     const eventId = c.req.header('x-shopify-event-id') ?? c.req.header('x-shopify-webhook-id') ?? '';
     if (!topic || !isValidShopDomain(shop) || !eventId) return c.json({ error: 'missing_headers' }, 400);
+
+    // Replay protection: the HMAC covers only the body, so a captured delivery could be
+    // re-sent with new headers. Refuse deliveries triggered too long ago.
+    const triggeredHeader = c.req.header('x-shopify-triggered-at');
+    const triggeredAt = triggeredHeader ? new Date(triggeredHeader) : null;
+    if (
+      triggeredAt &&
+      !Number.isNaN(triggeredAt.getTime()) &&
+      ctx.now().getTime() - triggeredAt.getTime() > MAX_DELIVERY_AGE_MS
+    ) {
+      c.get('log').warn({ triggered_at: triggeredHeader }, 'stale webhook delivery refused');
+      return c.json({ error: 'stale_delivery' }, 400);
+    }
 
     let payload: Record<string, unknown>;
     try {
@@ -42,6 +58,7 @@ export function webhookRoutes(ctx: Ctx) {
       topic,
       shop,
       apiVersion: c.req.header('x-shopify-api-version') ?? null,
+      triggeredAt: triggeredAt && !Number.isNaN(triggeredAt.getTime()) ? triggeredAt : null,
       payload,
     });
     if (!row) {

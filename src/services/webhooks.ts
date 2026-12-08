@@ -22,6 +22,7 @@ export async function storeWebhookEvent(
     shop: string;
     apiVersion: string | null;
     payload: unknown;
+    triggeredAt?: Date | null;
   },
 ): Promise<WebhookEventRow | null> {
   const row = await ctx.db
@@ -33,6 +34,7 @@ export async function storeWebhookEvent(
       topic: e.topic,
       shop_domain: e.shop,
       api_version: e.apiVersion,
+      triggered_at: e.triggeredAt ?? null,
       payload: JSON.stringify(e.payload),
     })
     .onConflict((oc) => oc.columns(['app_slug', 'event_id', 'topic']).doNothing())
@@ -45,14 +47,14 @@ export async function storeWebhookEvent(
 async function claim(ctx: Ctx, id: string): Promise<WebhookEventRow | undefined> {
   return ctx.db
     .updateTable('webhook_events')
-    .set({ status: 'processing', attempts: sql`attempts + 1` })
+    .set({ status: 'processing', attempts: sql`attempts + 1`, claimed_at: sql<Date>`now()` })
     .where('id', '=', id)
     .where((eb) =>
       eb.or([
         eb('status', 'in', ['pending', 'failed']),
         eb.and([
           eb('status', '=', 'processing'),
-          eb('received_at', '<', sql<Date>`now() - interval '10 minutes'`),
+          eb('claimed_at', '<', sql<Date>`now() - interval '10 minutes'`),
         ]),
       ]),
     )
@@ -69,7 +71,10 @@ async function handle(ctx: Ctx, ev: WebhookEventRow): Promise<void> {
   >;
   switch (ev.topic) {
     case 'app/uninstalled':
-      await markUninstalled(ctx, ev.app_slug, ev.shop_domain);
+      if (!(await markUninstalled(ctx, ev.app_slug, ev.shop_domain, ev.triggered_at ?? ev.received_at))) {
+        scoped(ev.app_slug, ev.shop_domain).info('app/uninstalled older than the current install; ignored');
+        return;
+      }
       await ctx.redis.del(blockedKey(ev.app_slug, ev.shop_domain));
       return;
     case 'app_subscriptions/update': {
@@ -143,7 +148,7 @@ export async function retryWebhookEvents(ctx: Ctx): Promise<number> {
         eb('status', '=', 'failed'),
         eb.and([
           eb('status', '=', 'processing'),
-          eb('received_at', '<', sql<Date>`now() - interval '10 minutes'`),
+          eb('claimed_at', '<', sql<Date>`now() - interval '10 minutes'`),
         ]),
       ]),
     )

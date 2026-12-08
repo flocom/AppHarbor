@@ -41,9 +41,14 @@ export const securityHeaders: MiddlewareHandler<HonoEnv> = async (c, next) => {
   h.delete('X-Powered-By');
 };
 
+const SHOPIFY_SIGNED_PATH = /^\/[^/]+\/(webhooks|proxy)(\/|$)/;
+
 export function globalRateLimit(ctx: Ctx): MiddlewareHandler<HonoEnv> {
   return async (c, next) => {
     if (c.req.path === '/healthz' || c.req.path === '/readyz') return next();
+    // Webhooks and app-proxy calls come from a small pool of Shopify IPs shared by every
+    // shop: they are authenticated by signature and rate limited per shop instead.
+    if (SHOPIFY_SIGNED_PATH.test(c.req.path)) return next();
     const r = await hitRateLimit(ctx.redis, 'ip', clientIp(c), ctx.env.GLOBAL_RATE_LIMIT_PER_MINUTE);
     if (!r.allowed) {
       c.header('Retry-After', String(r.retryAfter));

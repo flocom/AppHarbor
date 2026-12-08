@@ -2,7 +2,7 @@ import type { Ctx } from '../context.js';
 import type { LoadedApp } from '../config/app-schema.js';
 import { decrypt, encrypt } from '../lib/crypto.js';
 import { acquireLock } from '../lib/redis.js';
-import { refreshToken, type TokenResponse } from '../shopify/client.js';
+import { refreshToken, ShopifyHttpError, type TokenResponse } from '../shopify/client.js';
 import type { ShopRow } from '../db/types.js';
 import { audit } from './audit.js';
 
@@ -117,7 +117,8 @@ export async function getAccessToken(ctx: Ctx, app: LoadedApp, shop: string): Pr
   if (fresh(row)) return decrypt(ctx.ring, row.access_token_enc!, aad(slug, shop, 'access'));
 
   const lockKey = `lock:refresh:${slug}:${shop}`;
-  for (let i = 0; i < 40; i++) {
+  // Wait up to ~25s: longer than one refresh call (15s timeout) + DB write.
+  for (let i = 0; i < 100; i++) {
     const release = await acquireLock(ctx.redis, lockKey, 30_000);
     if (!release) {
       await new Promise((r) => setTimeout(r, 250));
@@ -138,22 +139,46 @@ export async function getAccessToken(ctx: Ctx, app: LoadedApp, shop: string): Pr
           `refresh token missing/expired for ${shop}; merchant must open the app`,
         );
       }
-      const t = await refreshToken(
-        ctx,
-        app,
-        shop,
-        decrypt(ctx.ring, row.refresh_token_enc, aad(slug, shop, 'refresh')),
-      );
+      let t: TokenResponse;
+      try {
+        t = await refreshToken(
+          ctx,
+          app,
+          shop,
+          decrypt(ctx.ring, row.refresh_token_enc, aad(slug, shop, 'refresh')),
+        );
+      } catch (e) {
+        // 400/401 (invalid_grant, revoked): retrying won't help until the merchant opens the app.
+        if (e instanceof ShopifyHttpError && (e.status === 400 || e.status === 401)) {
+          throw new ReauthRequiredError(
+            `refresh rejected by Shopify for ${shop} (${e.status}); merchant must open the app`,
+          );
+        }
+        throw e;
+      }
       const cols = tokenColumns(ctx, slug, shop, t, ctx.now());
-      await ctx.db
-        .updateTable('shops')
-        .set({
-          ...cols,
-          refresh_token_enc: cols.refresh_token_enc ?? row.refresh_token_enc,
-          updated_at: ctx.now(),
-        })
-        .where('id', '=', row.id)
-        .execute();
+      // The old refresh token is now retired: retry the write so the new pair isn't lost.
+      let updated = 0;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const r = await ctx.db
+            .updateTable('shops')
+            .set({
+              ...cols,
+              refresh_token_enc: cols.refresh_token_enc ?? row.refresh_token_enc,
+              updated_at: ctx.now(),
+            })
+            .where('id', '=', row.id)
+            .where('installed', '=', true) // never resurrect tokens after an uninstall
+            .executeTakeFirst();
+          updated = Number(r.numUpdatedRows);
+          break;
+        } catch (e) {
+          if (attempt === 2) throw e;
+          await new Promise((res) => setTimeout(res, 200 * (attempt + 1)));
+        }
+      }
+      if (!updated) throw new NotInstalledError(`${shop} uninstalled ${slug} during token refresh`);
       return t.access_token;
     } finally {
       await release();
@@ -162,10 +187,19 @@ export async function getAccessToken(ctx: Ctx, app: LoadedApp, shop: string): Pr
   throw new Error(`could not acquire token refresh lock for ${shop}`);
 }
 
-/** app/uninstalled: delete tokens immediately; data stays until shop/redact. */
-export async function markUninstalled(ctx: Ctx, slug: string, shop: string): Promise<void> {
+/**
+ * app/uninstalled: delete tokens immediately; data stays until shop/redact.
+ * Ignored (returns false) when the shop was (re)installed after the event was triggered, so a
+ * late or retried delivery can't wipe a fresh install.
+ */
+export async function markUninstalled(
+  ctx: Ctx,
+  slug: string,
+  shop: string,
+  triggeredAt: Date,
+): Promise<boolean> {
   const now = ctx.now();
-  await ctx.db
+  const r = await ctx.db
     .updateTable('shops')
     .set({
       installed: false,
@@ -178,8 +212,11 @@ export async function markUninstalled(ctx: Ctx, slug: string, shop: string): Pro
     })
     .where('app_slug', '=', slug)
     .where('shop_domain', '=', shop)
-    .execute();
+    .where((eb) => eb.or([eb('installed_at', 'is', null), eb('installed_at', '<=', triggeredAt)]))
+    .executeTakeFirst();
+  if (!Number(r.numUpdatedRows)) return false;
   await audit(ctx, { app: slug, shop, actor: 'webhook', action: 'shop.uninstalled.tokens_deleted' });
+  return true;
 }
 
 export async function listInstalledShops(ctx: Ctx, slug: string): Promise<ShopRow[]> {

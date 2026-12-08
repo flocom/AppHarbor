@@ -108,14 +108,57 @@ describe('usage -> quota -> metafield', () => {
     });
   });
 
+  it('ignores a subscription webhook whose signed shop GID does not match (replayed delivery)', async () => {
+    await t.webhook('app_subscriptions/update', {
+      app_subscription: {
+        admin_graphql_api_id: 'gid://shopify/AppSubscription/99',
+        name: 'Pro',
+        status: 'ACTIVE',
+        admin_graphql_api_shop_id: 'gid://shopify/Shop/999999',
+      },
+    });
+    await settle(t.ctx);
+    const shop = await t.ctx.db
+      .selectFrom('shops')
+      .selectAll()
+      .where('shop_domain', '=', SHOP)
+      .executeTakeFirstOrThrow();
+    expect(shop.plan_key).toBe('free');
+  });
+
+  it('refuses stale deliveries (X-Shopify-Triggered-At older than 72h)', async () => {
+    const body = JSON.stringify({ app_subscription: { admin_graphql_api_id: 'x', status: 'ACTIVE' } });
+    const { signWebhook } = await import('../../src/lib/hmac.js');
+    const r = await t.http.request('/demo-timer/webhooks', {
+      method: 'POST',
+      body,
+      headers: {
+        'x-shopify-topic': 'app_subscriptions/update',
+        'x-shopify-shop-domain': SHOP,
+        'x-shopify-event-id': 'old-1',
+        'x-shopify-triggered-at': '2026-12-01T00:00:00Z',
+        'x-shopify-hmac-sha256': signWebhook(body, 'shpss_test_secret_0123456789abcdef'),
+      },
+    });
+    expect(r.status).toBe(400);
+  });
+
   it('removes the metafield as soon as the plan changes (app_subscriptions/update)', async () => {
+    const gid = (
+      await t.ctx.db
+        .selectFrom('shops')
+        .select('shop_gid')
+        .where('shop_domain', '=', SHOP)
+        .executeTakeFirstOrThrow()
+    ).shop_gid;
     const r = await t.webhook('app_subscriptions/update', {
       app_subscription: {
         admin_graphql_api_id: 'gid://shopify/AppSubscription/77',
         name: 'Starter',
         status: 'ACTIVE',
-        admin_graphql_api_shop_id: 'gid://shopify/Shop/1',
+        admin_graphql_api_shop_id: gid,
         plan_handle: 'starter',
+        updated_at: '2026-12-08T10:00:00Z',
       },
     });
     expect(r.status).toBe(200);
@@ -128,6 +171,36 @@ describe('usage -> quota -> metafield', () => {
     expect(shop.plan_key).toBe('starter');
     expect(t.mock.state.metafields[SHOP]!['$app.quota']).toBeUndefined();
     expect(await t.ctx.redis.exists(`qb:demo-timer:${SHOP}`)).toBe(0);
+  });
+
+  it('keeps the handle-resolved plan when the Admin API refresh only knows the name', async () => {
+    // Shopify lists the subscription under a display name that is not in shopify_plan_names.
+    t.mock.state.subscriptions[SHOP] = [
+      { id: 'gid://shopify/AppSubscription/77', name: 'Starter (2026)', status: 'ACTIVE' },
+    ];
+    const { refreshSubscription } = await import('../../src/services/subscriptions.js');
+    const res = await refreshSubscription(t.ctx, t.ctx.registry.get('demo-timer')!, SHOP);
+    expect(res.planKey).toBe('starter');
+    t.mock.state.subscriptions[SHOP] = [];
+  });
+
+  it('ignores out-of-order subscription webhooks', async () => {
+    await t.webhook('app_subscriptions/update', {
+      app_subscription: {
+        admin_graphql_api_id: 'gid://shopify/AppSubscription/77',
+        name: 'Starter',
+        status: 'CANCELLED',
+        plan_handle: 'starter',
+        updated_at: '2026-12-08T09:00:00Z',
+      },
+    });
+    await settle(t.ctx);
+    const shop = await t.ctx.db
+      .selectFrom('shops')
+      .selectAll()
+      .where('shop_domain', '=', SHOP)
+      .executeTakeFirstOrThrow();
+    expect(shop.plan_key).toBe('starter');
   });
 
   it('re-blocks on downgrade, then unblocks when the month changes', async () => {

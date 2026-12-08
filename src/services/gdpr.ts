@@ -62,9 +62,30 @@ export async function recordGdprRequest(
   return row;
 }
 
-/** shop/redact: remove all data of one shop for one app (DB + Redis). */
+/**
+ * shop/redact: remove all data of one shop for one app (Redis + DB).
+ * Redis goes FIRST (counters + usage index members) so a consolidation run in between can't
+ * re-insert usage rows for the purged shop.
+ */
 export async function purgeShopData(ctx: Ctx, slug: string, shop: string): Promise<Record<string, number>> {
   const counts: Record<string, number> = {};
+  const prefix = `${slug}|${shop}|`;
+  let indexMembers = 0;
+  let cursor = '0';
+  do {
+    const [next, keys] = await ctx.redis.scan(cursor, 'MATCH', 'uidx:*', 'COUNT', 200);
+    cursor = next;
+    for (const key of keys) {
+      const members = (await ctx.redis.smembers(key)).filter((m) => m.startsWith(prefix));
+      if (members.length) indexMembers += await ctx.redis.srem(key, ...members);
+    }
+  } while (cursor !== '0');
+  counts.redis_keys =
+    (await deleteByPattern(ctx, `uc:${slug}:${shop}:*`)) +
+    (await deleteByPattern(ctx, `ud:${slug}:${shop}:*`)) +
+    (await ctx.redis.del(blockedKey(slug, shop)));
+  counts.redis_index_members = indexMembers;
+
   await ctx.db.transaction().execute(async (trx) => {
     for (const table of ['usage_daily', 'usage_monthly', 'subscriptions', 'shops'] as const) {
       const r = await trx
@@ -83,11 +104,28 @@ export async function purgeShopData(ctx: Ctx, slug: string, shop: string): Promi
       .executeTakeFirst();
     counts.webhook_events = Number(del.numDeletedRows);
   });
-  counts.redis_keys =
-    (await deleteByPattern(ctx, `uc:${slug}:${shop}:*`)) +
-    (await deleteByPattern(ctx, `ud:${slug}:${shop}:*`)) +
-    (await ctx.redis.del(blockedKey(slug, shop)));
   return counts;
+}
+
+/** True when the shop reinstalled the app after the redact request was triggered. */
+async function reinstalledSince(ctx: Ctx, req: GdprRequestRow): Promise<boolean> {
+  const shop = await ctx.db
+    .selectFrom('shops')
+    .select(['installed', 'installed_at'])
+    .where('app_slug', '=', req.app_slug)
+    .where('shop_domain', '=', req.shop_domain)
+    .executeTakeFirst();
+  if (!shop?.installed || !shop.installed_at) return false;
+  let triggered = req.received_at;
+  if (req.webhook_event_id) {
+    const ev = await ctx.db
+      .selectFrom('webhook_events')
+      .select('triggered_at')
+      .where('id', '=', req.webhook_event_id)
+      .executeTakeFirst();
+    if (ev?.triggered_at) triggered = ev.triggered_at;
+  }
+  return shop.installed_at > triggered;
 }
 
 export async function executeGdprRequest(ctx: Ctx, req: GdprRequestRow): Promise<void> {
@@ -106,7 +144,9 @@ export async function executeGdprRequest(ctx: Ctx, req: GdprRequestRow): Promise
         result = { customer_data_held: false, deleted: 0 };
         break;
       case 'shop/redact':
-        result = { purged: await purgeShopData(ctx, req.app_slug, req.shop_domain) };
+        result = (await reinstalledSince(ctx, req))
+          ? { skipped: 'shop reinstalled the app after this request was triggered' }
+          : { purged: await purgeShopData(ctx, req.app_slug, req.shop_domain) };
         break;
       default:
         throw new Error(`unknown GDPR topic ${req.topic}`);
