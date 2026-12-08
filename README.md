@@ -3,7 +3,7 @@
 **One Docker stack that serves the backend of N public Shopify apps (App Store). Each app is one
 config file. Adding an app requires no code change.**
 
-[![Download latest release](https://img.shields.io/github/v/release/flocom/appharbor?label=download&style=for-the-badge)](https://github.com/flocom/appharbor/releases/latest)
+[![Download latest release](https://img.shields.io/github/v/release/flocom/AppHarbor?label=download&style=for-the-badge)](https://github.com/flocom/AppHarbor/releases/latest)
 
 - Token exchange with **expiring offline tokens** + refresh-token rotation, encrypted at rest (AES-256-GCM, key ring)
 - Webhooks (HMAC, dedup on `X-Shopify-Event-Id`, 200-fast + background processing + retries), the 3 GDPR compliance topics
@@ -36,10 +36,10 @@ config file. Adding an app requires no code change.**
 ## Quick start
 
 ```bash
-git clone https://github.com/flocom/appharbor.git shopify-app-host && cd shopify-app-host
+git clone https://github.com/flocom/AppHarbor.git shopify-app-host && cd shopify-app-host
 ```
 
-(or download the archive from the [latest release](https://github.com/flocom/appharbor/releases/latest))
+(or download the archive from the [latest release](https://github.com/flocom/AppHarbor/releases/latest))
 
 ```bash
 cp .env.example .env && chmod 600 .env    # fill in passwords, TOKEN_ENCRYPTION_KEYS, tunnel token, app secrets
