@@ -77,8 +77,8 @@ jobs:
       - name: Integration tests
         run: npm run test:integration
         env:
-          DATABASE_URL: postgres://apphost:apphost@127.0.0.1:5432/apphost_test
-          REDIS_URL: redis://127.0.0.1:6379/0
+          TEST_DATABASE_URL: postgres://apphost:apphost@127.0.0.1:5432/apphost_test
+          TEST_REDIS_URL: redis://127.0.0.1:6379/0
           NODE_ENV: test
 
       - name: Shell scripts

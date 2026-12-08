@@ -23,8 +23,8 @@ trap 'exit 130' INT TERM
 
 "${COMPOSE[@]}" up -d --wait --wait-timeout 120
 
-export DATABASE_URL=postgres://apphost:apphost@127.0.0.1:55432/apphost_test
-export REDIS_URL=redis://127.0.0.1:56379/0
+export TEST_DATABASE_URL=postgres://apphost:apphost@127.0.0.1:55432/apphost_test
+export TEST_REDIS_URL=redis://127.0.0.1:56379/0
 export NODE_ENV=test
 
 cd "$ROOT"
