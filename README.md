@@ -3,8 +3,8 @@
 **One Docker stack that serves the backend of N public Shopify apps (App Store). Each app is one
 config file. Adding an app requires no code change.**
 
-[![Download ZIP](https://img.shields.io/badge/download-ZIP-2ea44f?style=for-the-badge)](https://github.com/flocom/AppHarbor/archive/refs/heads/claude/gracious-knuth-8hymwv.zip)
-[![Download tar.gz](https://img.shields.io/badge/download-tar.gz-2ea44f?style=for-the-badge)](https://github.com/flocom/AppHarbor/archive/refs/heads/claude/gracious-knuth-8hymwv.tar.gz)
+[![Download ZIP](https://img.shields.io/badge/download-ZIP-2ea44f?style=for-the-badge)](https://github.com/flocom/AppHarbor/archive/refs/heads/main.zip)
+[![Download tar.gz](https://img.shields.io/badge/download-tar.gz-2ea44f?style=for-the-badge)](https://github.com/flocom/AppHarbor/archive/refs/heads/main.tar.gz)
 [![Releases](https://img.shields.io/github/v/release/flocom/AppHarbor?label=release&style=for-the-badge)](https://github.com/flocom/AppHarbor/releases)
 
 - Token exchange with **expiring offline tokens** + refresh-token rotation, encrypted at rest (AES-256-GCM, key ring)
@@ -46,7 +46,7 @@ git clone https://github.com/flocom/AppHarbor.git shopify-app-host && cd shopify
 Or without git:
 
 ```bash
-curl -L https://github.com/flocom/AppHarbor/archive/refs/heads/claude/gracious-knuth-8hymwv.tar.gz | tar xz && cd AppHarbor-*
+curl -L https://github.com/flocom/AppHarbor/archive/refs/heads/main.tar.gz | tar xz && cd AppHarbor-*
 ```
 
 ```bash

@@ -38,10 +38,7 @@ RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev
 # --- runtime (target platform) ---
 FROM ${NODE_IMAGE} AS runtime
 WORKDIR /app
-ENV NPM_CONFIG_UPDATE_NOTIFIER=false \
-    NPM_CONFIG_FUND=false \
-    NPM_CONFIG_AUDIT=false \
-    NODE_ENV=production \
+ENV NODE_ENV=production \
     PORT=3000 \
     APPS_DIR=/app/apps
 
@@ -56,8 +53,13 @@ COPY --chmod=0755 docker/entrypoint-node.sh /usr/local/bin/entrypoint-node.sh
 # `node`, makes Docker initialise the empty volume with that ownership so the budget
 # container (running as `node`) can write budget.env into it.
 # /app/apps is the mount point of the read-only ./apps bind mount.
+# The runtime never needs a package manager: removing npm, npx, corepack and yarn shrinks the
+# attack surface (and drops their bundled dependencies from vulnerability scans).
 RUN mkdir -p /run/budget /app/apps \
- && chown node:node /run/budget
+ && chown node:node /run/budget \
+ && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-* \
+           /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+           /usr/local/bin/yarn /usr/local/bin/yarnpkg
 
 USER node
 EXPOSE 3000
