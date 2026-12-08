@@ -72,6 +72,17 @@ describe('validation', () => {
     expect(() => parseJobPayload('deploy', { app_id: id, ref: 'a;rm -rf' })).toThrow();
     expect(() => parseJobPayload('rollback', { app_id: id })).toThrow();
   });
+  it('accepts every payload the console enqueues', () => {
+    const id = '00000000-0000-4000-8000-000000000000';
+    const sha = 'a'.repeat(40);
+    for (const reason of ['create', 'manual', 'config'] as const)
+      expect(() => parseJobPayload('deploy', { app_id: id, reason })).not.toThrow();
+    expect(() => parseJobPayload('deploy', { app_id: id, ref: sha, reason: 'manual' })).not.toThrow();
+    expect(() => parseJobPayload('rollback', { app_id: id, deployment_id: id })).not.toThrow();
+    expect(() => parseJobPayload('restart_app', { app_id: id })).not.toThrow();
+    expect(() => parseJobPayload('delete_app', { app_id: id, drop_database: true })).not.toThrow();
+    expect(() => parseJobPayload('sync_repos', {})).not.toThrow();
+  });
 });
 
 describe('redaction', () => {

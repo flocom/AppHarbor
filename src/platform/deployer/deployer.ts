@@ -365,7 +365,13 @@ export class Deployer {
   }
 
   async handleDeploy(
-    p: { app_id: string; ref?: string; deployment_id?: string; trigger?: 'auto' | 'manual' },
+    p: {
+      app_id: string;
+      ref?: string;
+      deployment_id?: string;
+      trigger?: 'auto' | 'manual';
+      reason?: 'create' | 'manual' | 'config';
+    },
     requestedBy: string,
     signal: AbortSignal,
   ): Promise<Record<string, unknown>> {
@@ -415,7 +421,7 @@ export class Deployer {
           app_id: app.id,
           commit_sha: sha,
           commit_message: message,
-          trigger: p.trigger ?? 'manual',
+          trigger: p.trigger ?? (p.reason === 'config' ? 'config' : 'manual'),
           requested_by: requestedBy,
           status: 'queued',
         })

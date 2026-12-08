@@ -40,6 +40,8 @@ export const JobPayloadSchemas = {
       deployment_id: uuid.optional(),
       /** Internal: 'auto' for deploys triggered by the repo sync. Defaults to 'manual'. */
       trigger: z.enum(['auto', 'manual']).optional(),
+      /** Set by the console: why the deploy was requested ('config' = env/settings change). */
+      reason: z.enum(['create', 'manual', 'config']).optional(),
     })
     .strict(),
   rollback: z.object({ app_id: uuid, deployment_id: uuid }).strict(),
