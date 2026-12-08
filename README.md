@@ -28,13 +28,14 @@ config file. Adding an app requires no code change.**
 7. [Deploying on Oracle Cloud + Cloudflare Tunnel](#deploying-on-oracle-cloud--cloudflare-tunnel)
 8. [Automatic updates (zero downtime)](#automatic-updates-zero-downtime)
 9. [Admin console](#admin-console)
-10. [Resource caps](#resource-caps)
-11. [Backups and restore](#backups-and-restore)
-12. [Key rotation](#key-rotation)
-13. [Security model](#security-model)
-14. [Development and tests](#development-and-tests)
-15. [Troubleshooting](#troubleshooting)
-16. [Assumptions and Shopify doc uncertainties](#assumptions-and-shopify-doc-uncertainties)
+10. [Deploying your Shopify apps (Netlify-like)](#deploying-your-shopify-apps-netlify-like)
+11. [Resource caps](#resource-caps)
+12. [Backups and restore](#backups-and-restore)
+13. [Key rotation](#key-rotation)
+14. [Security model](#security-model)
+15. [Development and tests](#development-and-tests)
+16. [Troubleshooting](#troubleshooting)
+17. [Assumptions and Shopify doc uncertainties](#assumptions-and-shopify-doc-uncertainties)
 
 ---
 
@@ -476,7 +477,7 @@ The Platform page has an **Updates** section, and the header shows a badge (and 
    - Policy: _Allow_, include **Emails** = the administrators' addresses (keep it to named emails, not a whole domain).
    - Session duration: 24 hours or less.
    - Copy the **Application Audience (AUD) Tag** into `CF_ACCESS_AUD`, and your team domain (`<team>.cloudflareaccess.com`) into `CF_ACCESS_TEAM_DOMAIN`.
-2. **Tunnel**: add a public hostname `console.example.com` → `http://console:3100` to the existing Cloudflare Tunnel. Never publish the console without the Access application in front of it.
+2. **Tunnel**: add a public hostname `console.example.com` → `http://proxy:8080` to the existing Cloudflare Tunnel (the proxy routes `CONSOLE_HOSTNAME` to the console). Never publish the console without the Access application in front of it.
 3. Set `CONSOLE_HOSTNAME` and `PLATFORM_BASE_DOMAIN` in `.env`, then `docker compose up -d console`.
 4. Create the first administrator and open the printed one-time link (valid 15 minutes, for that email only) to register a passkey:
 
@@ -487,6 +488,146 @@ The Platform page has an **Updates** section, and the header shows a badge (and 
    Register a second passkey (a hardware key or another device) from Settings as a backup. Further administrators are invited from Settings.
 
 Local development: `npm run console:dev` with `NODE_ENV=development`, `CONSOLE_DEV_INSECURE_NO_ACCESS=1`, `CONSOLE_DEV_ACCESS_EMAIL=you@example.com` and `CONSOLE_DEV_ORIGIN=http://localhost:3100` (all three are refused when `NODE_ENV=production`), and `npm run build:console-web` for the front-end.
+
+## Deploying your Shopify apps (Netlify-like)
+
+Besides the multi-tenant app-host, the platform can build and run **your own Shopify apps** (for
+example apps made from Shopify's Remix / React Router template), each from a private GitHub
+repository, each on its own hostname, with zero-downtime blue/green deploys. Two services do the
+work: `deployer` (polls GitHub, builds, runs, switches the proxy) and `docker-guard` (the only
+holder of the Docker socket, see [Security](#security-of-the-deployer)). The console only writes
+rows and jobs; it never talks to Docker.
+
+```
+console ──(deployed_apps, app_env_vars, platform_settings, platform_jobs)──► Postgres
+deployer ──poll every DEPLOYER_POLL_SECONDS──► api.github.com (read-only token)
+   │  new commit on the branch ─► tarball ─► docker build (BuildKit, no pull of the app's base
+   │                                         image unless absent, no host mounts, no network mode)
+   │  start <slug>-green next to <slug>-blue on appnet-<slug> ─► health check (2 × HTTP < 500)
+   │  rewrite /etc/caddy-apps/apps.caddy + POST /load (Caddy admin API over a unix socket)
+   └─ drain 10 s, stop the old colour, keep the last DEPLOYER_KEEP_IMAGES images (rollback)
+Cloudflare Tunnel ─► proxy:8080 ─► Host <slug>.<PLATFORM_BASE_DOMAIN> ─► appharbor-app-<slug>-<colour>:<port>
+```
+
+### 1. Create the GitHub token
+
+A **fine-grained personal access token**, resource owner = the account or organisation that owns
+the repositories, _Only select repositories_ (the app repositories), permissions **Contents:
+Read-only** and **Metadata: Read-only**, nothing else. Paste it in the console (Settings → GitHub
+token). It is stored encrypted (AES-256-GCM, AAD `setting:github_token`), sent only to
+`api.github.com` (never to the tarball download host after the redirect), never logged, and
+redacted from build output. Expiry/revocation shows up in the console as _GitHub: invalid token_
+and no deploy happens until it is replaced. There are no webhooks: the deployer polls
+(conditional requests, `ETag`; 120 s by default, rate limits are respected).
+
+### 2. Hostnames (Cloudflare)
+
+- `.env`: `PLATFORM_BASE_DOMAIN=apps.example.com` (apps default to `<slug>.apps.example.com`;
+  a custom hostname per app is possible) and `CONSOLE_HOSTNAME=console.example.com`.
+- Cloudflare Zero Trust → Tunnels → your tunnel → _Public hostnames_: add
+  `*.apps.example.com` → `http://proxy:8080` and `console.example.com` → `http://proxy:8080`
+  (next to the existing app-host hostname). DNS: a proxied CNAME `*.apps` →
+  `<tunnel-id>.cfargotunnel.com` (the dashboard creates it for non-wildcard names only; add the
+  wildcard record by hand). TLS ends at Cloudflare; the apps see `X-Forwarded-Proto: https`.
+- Unknown hostnames get a 404 from the proxy, an app without a healthy container a 503.
+
+### 3. Add an app
+
+In the console: repository (`owner/name`), branch, optional root directory (monorepo), build mode
+(`auto`: the repository's `Dockerfile` if present, else the platform's Node.js build:
+`npm ci`/`pnpm`/`yarn` + `build` script + `start` script or `main`), port (default 3000), health
+check path, memory (MB) and CPU, _wants database_, _wants Redis_, environment variables (secrets
+are encrypted, AAD `env:<app_id>:<KEY>`). Shopify's template works as is: its Dockerfile runs
+`npm run docker-start` (Prisma migrations then the server).
+
+Variables set by the platform (they override yours): `PORT`, `HOST=0.0.0.0`, `NODE_ENV=production`,
+`SHOPIFY_APP_URL=https://<hostname>`, and when requested `DATABASE_URL`
+(`postgres://app_<slug>:…@pg:5432/app_<slug>`) and `REDIS_URL` + `REDIS_KEY_PREFIX=app:<slug>:`.
+Set `SHOPIFY_API_KEY`, `SHOPIFY_API_SECRET`, `SCOPES` yourself. In the Partner Dashboard use
+`https://<hostname>` as the App URL and `https://<hostname>/auth/callback` (template default) as
+redirect URL.
+
+Each push to the branch deploys automatically (`auto_deploy`); the console can also deploy a
+branch/sha, roll back to any previous deployment still having its image, restart (same image,
+blue/green), or delete (soft delete; the database is kept unless _drop database_ is ticked).
+A deploy that fails to build or to become healthy leaves the current version serving. Build and
+deploy logs (secrets redacted: token, every app secret value, generated passwords) are in the
+console; runtime logs (last 500 lines, redacted) are refreshed every 15 s.
+
+### 4. Limits and behaviour
+
+- Containers: read-only root filesystem (+ `/tmp` tmpfs of `DEPLOYER_APP_TMPFS_MB`), non-root
+  (`10001:10001`, or `1000:1000` when the image declares `USER node`; root is never used), all
+  capabilities dropped, `no-new-privileges`, PID limit, memory = memory+swap limit, CPU quota,
+  `init`, log rotation, no published port, no Docker socket, no host mount.
+  `writable_rootfs` (console) lifts the read-only root FS for apps that write next to their code
+  (some Prisma engines download binaries at start: prefer generating them at build time).
+- Memory budget: the sum of `memory_mb` of the live apps must stay under `APPS_MEM_BUDGET_MB`
+  (from `budget.env`); a deploy that would exceed it is refused before anything starts. During a
+  switch both colours run for a few seconds.
+- Builds run in the `shopify-apps.slice` too (`cgroupparent`), but BuildKit's memory is not
+  capped per build: a build that needs a lot of memory competes with the slice. Build timeout:
+  `DEPLOYER_BUILD_TIMEOUT_SECONDS` (900 s).
+- Environment variables are passed in the body of the Docker API create call, never on a command
+  line or in an `--env-file` on disk (deliberate deviation from an env file: nothing to clean up,
+  nothing readable by another process; `docker inspect` on the host still shows them).
+- A single deployer runs at a time (Postgres advisory lock). Stopping it cancels the builds in
+  progress and requeues their jobs; at start it fails stale deployments and removes orphan
+  containers / networks / images of apps that no longer exist.
+
+### Security of the deployer
+
+- **docker-guard** owns the Docker socket (network-less container, read-only, non-root with the
+  socket's group) and exposes a filtered API on a unix socket shared with the deployer only. It
+  forwards only: building images tagged `appharbor-app/<slug>:<tag>` (no remote context, no
+  network mode, no extra hosts, labels checked), creating containers named
+  `appharbor-app-<slug>-<colour>` from such an image with the hardened `HostConfig` above (no
+  privileged, binds, devices, host namespaces, capabilities, published ports, reserved labels;
+  root user refused), start/stop/remove/logs of those containers, `appnet-*` networks inside
+  `APPS_NETWORK_POOL`, and attaching only the platform containers labelled for it, in the same
+  compose project (`APPHARBOR_STACK_PROJECT`). Everything else (exec, attach, volumes, swarm,
+  plugins, system, other containers) is denied and logged. Residual risk: whoever controls the
+  deployer can run arbitrary code _inside_ hardened app containers and read the app secrets, and
+  a container escape through a kernel or runtime bug would reach the host, so keep the kernel and
+  Docker updated. The guard is a filter, not a sandbox.
+- Each app has its own network (`appnet-<slug>`, a /26 of `APPS_NETWORK_POOL`): apps cannot
+  reach each other, the console, the app-host, the platform database or the deployer. Postgres
+  and Redis join each network that needs them under the aliases `pg` / `redis` (labels
+  `appharbor.attach-aliases`). The proxy joins every app network and **aborts any request coming
+  from `APPS_NETWORK_POOL`**, so an app cannot use it to reach another app or the console.
+- Per-app Postgres role and database (`app_<slug>`, owner of its database, `CONNECT` revoked from
+  PUBLIC, member of the `appharbor_apps` group). Restrict the group in `pg_hba.conf` **before**
+  the generic rules:
+
+  ```
+  host  sameuser  +appharbor_apps  all  scram-sha-256
+  host  all       +appharbor_apps  all  reject
+  ```
+
+  The deployer logs a warning while the platform database still accepts connections from PUBLIC.
+
+- Per-app Redis ACL user `app_<slug>` limited to keys `app:<slug>:*` and to non-admin commands,
+  applied on every node of `REDIS_NODES`.
+- **Host firewall (manual, recommended)**: drop traffic from the app pool to the host and to the
+  cloud metadata service, e.g. with nftables/iptables in the `DOCKER-USER` chain:
+
+  ```bash
+  iptables -I DOCKER-USER -s 10.213.0.0/16 -d 169.254.169.254 -j DROP
+  iptables -I DOCKER-USER -s 10.213.0.0/16 -d <host private IP>/32 -j DROP
+  iptables -I INPUT -s 10.213.0.0/16 -j DROP   # services listening on the host itself
+  ```
+
+- `GITHUB_API_BASE` cannot be changed when `NODE_ENV=production` (it exists for tests only).
+
+### Updating the deployer
+
+`deployer` and `docker-guard` are part of the platform image and are updated by
+`scripts/auto-update.sh` like the other services (component `deployer` of a `platform_update`
+job: the script recreates `docker-guard` then `deployer`; running app containers are not
+touched, an interrupted build is requeued). The proxy is reloaded with `caddy_reload` (the
+Caddyfile imports the deployer's `apps.caddy`, so the apps keep their routes).
+
+---
 
 ## Resource caps
 
@@ -642,7 +783,8 @@ short downtime).
   non-HTML). **CORS is closed** (no `Access-Control-*` header anywhere; the front is same-origin).
 - Containers: no published ports, internal-only backend network, app and proxy containers read-only
   root FS, all capabilities dropped, `no-new-privileges`, non-root user. Caddy's admin API listens
-  on the proxy container's own loopback only (used for graceful reloads).
+  only on a unix socket shared with the deployer (no TCP admin endpoint; used for graceful
+  reloads). Deployed apps: see [Security of the deployer](#security-of-the-deployer).
 - GDPR: the host stores **no customer-level personal data** (only shop-level aggregates), so
   `customers/data_request` / `customers/redact` are recorded and answered "no data held";
   `shop/redact` purges the shop's rows and Redis keys. Payloads are minimised to identifiers once

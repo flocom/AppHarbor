@@ -55,10 +55,12 @@ COPY --chmod=0755 docker/entrypoint-node.sh /usr/local/bin/entrypoint-node.sh
 # `node`, makes Docker initialise the empty volume with that ownership so the budget
 # container (running as `node`) can write budget.env into it.
 # /app/apps is the mount point of the read-only ./apps bind mount.
+# /run/docker-guard, /run/caddy-apps and /var/lib/appharbor/work are mount points of the
+# deployer / docker-guard volumes (same ownership trick).
 # The runtime never needs a package manager: removing npm, npx, corepack and yarn shrinks the
 # attack surface (and drops their bundled dependencies from vulnerability scans).
-RUN mkdir -p /run/budget /app/apps \
- && chown node:node /run/budget \
+RUN mkdir -p /run/budget /app/apps /run/docker-guard /run/caddy-apps /var/lib/appharbor/work \
+ && chown node:node /run/budget /run/docker-guard /run/caddy-apps /var/lib/appharbor/work \
  && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-* \
            /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
            /usr/local/bin/yarn /usr/local/bin/yarnpkg

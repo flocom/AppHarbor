@@ -1,0 +1,9 @@
+{
+  "name": "e2e-node-app",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "build": "node -e \"require('fs').mkdirSync('build',{recursive:true});require('fs').writeFileSync('build/built.txt','platform-build')\"",
+    "start": "node server.js"
+  }
+}
