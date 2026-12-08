@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { sql } from 'kysely';
 import type { Ctx } from '../context.js';
@@ -9,7 +9,7 @@ import { apiRoutes } from './routes/api.js';
 import { webhookRoutes } from './routes/webhooks.js';
 import { proxyRoutes } from './routes/proxy.js';
 import { staticRoutes } from './routes/static.js';
-import { isDraining } from '../lib/lifecycle.js';
+import { DRAIN_PROBE_HEADER, isDraining } from '../lib/lifecycle.js';
 
 export function buildHttpApp(ctx: Ctx) {
   const app = new Hono<HonoEnv>();
@@ -29,11 +29,13 @@ export function buildHttpApp(ctx: Ctx) {
     }),
   );
 
+  // Draining is reported to the reverse proxy's probe only (see lib/lifecycle.ts).
+  const drainingFor = (c: Context<HonoEnv>) => isDraining() && c.req.header(DRAIN_PROBE_HEADER) !== undefined;
   app.get('/healthz', (c) =>
-    isDraining() ? c.json({ ok: false, draining: true }, 503) : c.json({ ok: true }),
+    drainingFor(c) ? c.json({ ok: false, draining: true }, 503) : c.json({ ok: true }),
   );
   app.get('/readyz', async (c) => {
-    if (isDraining()) return c.json({ ok: false, draining: true }, 503);
+    if (drainingFor(c)) return c.json({ ok: false, draining: true }, 503);
     const checks: Record<string, string> = {};
     try {
       await sql`select 1`.execute(ctx.db);

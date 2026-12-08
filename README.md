@@ -13,6 +13,7 @@ config file. Adding an app requires no code change.**
 - **Shopify App Pricing** — zero billing code: the active subscription is read and cached, plans map to limits
 - Quota worker: Redis → Postgres consolidation, hourly enforcement through an **app-owned `$app` shop metafield** read by your theme extension / Function, monthly reset, GDPR purges with audit log
 - Runs on Oracle Cloud ARM64 behind Cloudflare Tunnel, capped by a **systemd slice expressed as a percentage of the machine**
+- **Zero-downtime automatic updates**: CI tests and publishes a multi-arch image to GHCR, a systemd timer rolls it out blue/green behind Caddy, with automatic rollback
 
 ---
 
@@ -25,13 +26,14 @@ config file. Adding an app requires no code change.**
 5. [HTTP routes](#http-routes)
 6. [Billing, quotas and the blocking metafield](#billing-quotas-and-the-blocking-metafield)
 7. [Deploying on Oracle Cloud + Cloudflare Tunnel](#deploying-on-oracle-cloud--cloudflare-tunnel)
-8. [Resource caps](#resource-caps)
-9. [Backups and restore](#backups-and-restore)
-10. [Key rotation](#key-rotation)
-11. [Security model](#security-model)
-12. [Development and tests](#development-and-tests)
-13. [Troubleshooting](#troubleshooting)
-14. [Assumptions and Shopify doc uncertainties](#assumptions-and-shopify-doc-uncertainties)
+8. [Automatic updates (zero downtime)](#automatic-updates-zero-downtime)
+9. [Resource caps](#resource-caps)
+10. [Backups and restore](#backups-and-restore)
+11. [Key rotation](#key-rotation)
+12. [Security model](#security-model)
+13. [Development and tests](#development-and-tests)
+14. [Troubleshooting](#troubleshooting)
+15. [Assumptions and Shopify doc uncertainties](#assumptions-and-shopify-doc-uncertainties)
 
 ---
 
@@ -56,11 +58,21 @@ sudo scripts/install-slice.sh             # systemd slice: MemoryHigh 35%, Memor
 ```
 
 ```bash
-docker compose up -d
+docker compose pull && docker compose up -d     # image built by CI (ghcr.io/flocom/appharbor:latest)
+```
+
+Or build the image from your checkout instead of pulling it (same image name, see `APP_IMAGE`):
+
+```bash
+docker compose build && docker compose up -d
 ```
 
 ```bash
-docker compose ps && docker compose logs -f app-host
+docker compose ps && docker compose logs -f app-host-blue app-host-green
+```
+
+```bash
+sudo scripts/install-autoupdate.sh        # optional: zero-downtime automatic updates (systemd timer)
 ```
 
 ---
@@ -74,7 +86,10 @@ docker compose ps && docker compose logs -f app-host
    Internet ──► Cloudflare edge ──► cloudflared (tunnel, no open port)
                                             │
                                             ▼
-              ┌──────────────────── app-host (Hono, Node 22, N cluster workers) ─────────────────────┐
+                              proxy (Caddy :8080, health checks + retries)
+                                    │                         │
+                                    ▼                         ▼
+              ┌──── app-host-blue ───── = ───── app-host-green (Hono, Node 22, N cluster workers each) ┐
               │ /:slug/            static front + CSP frame-ancestors                                 │
               │ /:slug/auth/session  session token → token exchange (expiring offline) → encrypted    │
               │ /:slug/api/*       plan / usage / limits for the admin front                          │
@@ -95,6 +110,11 @@ docker compose ps && docker compose logs -f app-host
               │ */5   GDPR execution safety net + webhook retries      daily: retention     │
               └─────────────────────────────────────────────────────────────────────────────┘
 ```
+
+**Two app-host colours.** `app-host-blue` and `app-host-green` are identical and both serve
+traffic: Caddy round-robins them, checks `/healthz` every second and retries a request that could
+not reach one colour on the other. Updates recreate them one at a time, so one always serves (see
+[Automatic updates](#automatic-updates-zero-downtime)).
 
 **Multi-tenancy.** `apps/` holds one `<slug>.json|.yaml` per app, validated by a zod schema
 (`src/config/app-schema.ts`). The registry loads them at startup and **hot-reloads on change**
@@ -179,10 +199,11 @@ npm run app:check
 
 ### 5. Apply
 
-Config files are hot-reloaded, but env vars are read at startup, so pick up the new secret:
+Config files are hot-reloaded, but env vars are read at startup, so pick up the new secret with a
+rolling restart (one colour at a time, no downtime):
 
 ```bash
-docker compose up -d app-host worker
+scripts/auto-update.sh --force
 ```
 
 Install the app on a dev store: opening it calls `POST /my-app/auth/session` (token exchange) and
@@ -282,12 +303,129 @@ retries with a fresh token.
    publishes no port.
 3. **Cloudflare Tunnel**: Zero Trust → Networks → Tunnels → Create tunnel (cloudflared) → copy the
    token into `CLOUDFLARE_TUNNEL_TOKEN`. Add a public hostname `apps.example.com` → service
-   `http://app-host:3000`. Set `PUBLIC_URL=https://apps.example.com`.
-4. `sudo scripts/install-slice.sh`, then `docker compose up -d`. The app-host applies SQL migrations
-   at boot (advisory lock); the worker waits for it to be healthy.
+   `http://proxy:8080` (the Caddy proxy in front of the two app-host colours). Set
+   `PUBLIC_URL=https://apps.example.com`.
+4. `sudo scripts/install-slice.sh`, then `docker compose pull && docker compose up -d` (or
+   `docker compose build && docker compose up -d` to build locally). The app-host applies SQL
+   migrations at boot (advisory lock); the worker waits for it to be healthy.
 5. Check: `curl https://apps.example.com/readyz`.
+6. Optional but recommended: `sudo scripts/install-autoupdate.sh` (next section).
 
-Updating: `git pull && docker compose build && docker compose up -d`.
+**Upgrading a deployment from the single `app-host` layout** (before blue/green): pull the new
+code, change the tunnel's public hostname service from `http://app-host:3000` to
+`http://proxy:8080` in the Cloudflare dashboard, then once (a few seconds of downtime):
+
+```bash
+docker compose up -d --remove-orphans
+```
+
+---
+
+## Automatic updates (zero downtime)
+
+The stack updates itself when a new version lands on GitHub, without interrupting traffic.
+
+```
+git push ──► GitHub Actions (.github/workflows/ci.yml)
+               lint, format, typecheck, unit + integration tests (Postgres 16 / Redis 7)
+               └─ tests pass ──► docker buildx linux/arm64 + linux/amd64 ──► ghcr.io/<owner>/appharbor
+                                  tags: latest (default branch), <branch>, sha-<short>, v* semver
+
+server: apphost-autoupdate.timer (every 5 min) ──► scripts/auto-update.sh
+  1. git pull --ff-only (compose file / Caddyfile updates)  +  docker pull $APP_IMAGE
+  2. nothing new? "up to date", exit
+  3. tag the running image <repo>:rollback, re-run the budget container
+  4. recreate app-host-blue ── it drains (/healthz 503 to the proxy probe, Caddy routes everything
+     to green within ~1s, in-flight requests finish) ── new blue healthy ── same for green ── worker
+  5. a recreated service not healthy within UPDATE_HEALTH_TIMEOUT ──► it (and anything already
+     updated in this run) goes back to the previous image, the new image is marked bad, exit 1
+```
+
+How it stays up: Caddy (`docker/caddy/Caddyfile`) health-checks both colours every second and
+retries a request that cannot reach one colour on the other (`lb_try_duration 15s`). On SIGTERM an
+app-host keeps serving for `DRAIN_DELAY_MS` (5 s) while answering 503 to the proxy's probe only,
+marks its responses `Connection: close`, then stops accepting connections and lets in-flight
+requests finish (`SHUTDOWN_TIMEOUT_MS`, 20 s; `stop_grace_period` is 40 s). Measured on a real
+Docker daemon at 200 requests/s during a full blue → green → worker rollout and during a
+rolled-back rollout: 0 failed requests.
+
+**One-time setup**
+
+1. Let the server pull the image: make the package public (GitHub → your profile → Packages →
+   `appharbor` → Package settings → Change visibility → Public), **or** log in with a personal
+   access token that has the `read:packages` scope, as root (the timer runs as root):
+
+   ```bash
+   sudo docker login ghcr.io -u <github-user>
+   ```
+
+2. Choose what to follow in `.env` (see `.env.example`): `APP_IMAGE=ghcr.io/<owner>/appharbor:latest`
+   (default branch) or `:<branch>`; `UPDATE_SOURCE=git` instead builds on the server from
+   `git pull` (no registry needed, slower on a small VM).
+3. Install the timer:
+
+   ```bash
+   sudo scripts/install-autoupdate.sh                  # every 5 min; --interval 15min to change
+   ```
+
+**Day to day**
+
+```bash
+sudo systemctl start apphost-autoupdate.service     # check for an update now (or: sudo scripts/auto-update.sh)
+```
+
+```bash
+journalctl -u apphost-autoupdate -f                 # update log (timestamps, each step, rollbacks)
+```
+
+```bash
+sudo scripts/auto-update.sh --dry-run               # what would be done, changes nothing that runs
+```
+
+```bash
+sudo scripts/auto-update.sh --force                 # rolling restart (e.g. after editing .env), also deploys an image marked bad
+```
+
+```bash
+sudo touch .update-state/paused                     # pause updates; rm the file to resume
+```
+
+```bash
+sudo systemctl disable --now apphost-autoupdate.timer   # or stop the timer altogether
+```
+
+```bash
+sudo scripts/install-autoupdate.sh --status         # timer, last runs, last log lines
+```
+
+Settings (environment or `.env`): `APP_IMAGE`, `UPDATE_SOURCE` (`registry`|`git`),
+`UPDATE_HEALTH_TIMEOUT` (120 s), `UPDATE_PULL_REPO` (1), `UPDATE_GIT_BRANCH`, `UPDATE_STATE_DIR`
+(`.update-state/`: lock, bad images, checksums). `UPDATE_SKIP_PULL=1` is a testing aid: deploy
+whatever is tagged `$APP_IMAGE` locally without contacting git or the registry.
+
+Use the script (not a plain `docker compose up -d`) to roll out a new image or an `.env` change:
+compose would recreate both colours at the same time.
+
+**Migrations must be backward compatible (expand/contract).** The first recreated colour applies
+new migrations at boot while the other colour still runs the previous code against the migrated
+schema for a few seconds, and a rollback runs the previous code against it indefinitely. Add
+columns/tables (nullable or with defaults) in one release, start using them in the code, and only
+drop or rename what the previous release used in a later release.
+
+**Limits**
+
+- `postgres`, `redis` and `cloudflared` are never updated automatically (pinned third-party images,
+  restarting them interrupts service). Update them by hand: change the tag in
+  `docker-compose.yml`, then `docker compose pull postgres redis cloudflared && docker compose up -d
+postgres redis cloudflared` (a short interruption; a Postgres **major** upgrade needs a dump and
+  restore).
+- A change to the `proxy` service definition in `docker-compose.yml` recreates Caddy: a sub-second
+  gap for new connections (logged as a warning). A change to `docker/caddy/Caddyfile` alone is
+  applied with a graceful `caddy reload` (no gap).
+- Rollback covers the image. A bad `.env` or compose change with the same image is not reverted
+  (the script stops and logs it).
+- The proxy must be running for the rolling update to be seamless; a request that waits more than
+  `lb_try_duration` (15 s) for a healthy colour gets a 502.
 
 ---
 
@@ -311,21 +449,22 @@ sudo APPHOST_MEMORY_HIGH_PERCENT=30 APPHOST_MEMORY_PERCENT=35 APPHOST_CPU_PERCEN
 warns; `--sync-env` writes them). On every `docker compose up`, the one-shot **`budget`** container
 reads host RAM/CPUs and those percentages and writes `budget.env` to the `budget` volume:
 
-| Value                                                 | Rule (bounded)                                     |
-| ----------------------------------------------------- | -------------------------------------------------- |
-| `BUDGET_MEM`                                          | host RAM × `APPHOST_MEMORY_PERCENT`                |
-| `BUDGET_CPU`                                          | cores × `APPHOST_CPU_PERCENT`                      |
-| Postgres `shared_buffers`                             | ~25% of budget (32 MB – 8 GB)                      |
-| Postgres `effective_cache_size`                       | ~50% of budget                                     |
-| `max_connections`, `work_mem`, `maintenance_work_mem` | proportional, with min/max                         |
-| Redis `maxmemory`                                     | ~10% of budget, policy `noeviction`                |
-| Node `--max-old-space-size`                           | app-host 30% of budget ÷ workers, worker 10%       |
-| app-host cluster workers                              | `floor(BUDGET_CPU)` (1–8)                          |
-| PG pool per process                                   | keeps total connections < 60% of `max_connections` |
+| Value                                                 | Rule (bounded)                                           |
+| ----------------------------------------------------- | -------------------------------------------------------- |
+| `BUDGET_MEM`                                          | host RAM × `APPHOST_MEMORY_PERCENT`                      |
+| `BUDGET_CPU`                                          | cores × `APPHOST_CPU_PERCENT`                            |
+| Postgres `shared_buffers`                             | ~25% of budget (32 MB – 8 GB)                            |
+| Postgres `effective_cache_size`                       | ~50% of budget                                           |
+| `max_connections`, `work_mem`, `maintenance_work_mem` | proportional, with min/max                               |
+| Redis `maxmemory`                                     | ~10% of budget, policy `noeviction`                      |
+| Node `--max-old-space-size`                           | app-hosts 30% of budget ÷ all HTTP processes, worker 10% |
+| app-host cluster workers (per colour)                 | `floor(BUDGET_CPU / APP_HOST_INSTANCES)` (1–8)           |
+| PG pool per process                                   | keeps total connections < 60% of `max_connections`       |
 
-Each service logs the values it uses at startup (`docker compose logs budget postgres redis app-host`).
+`APP_HOST_INSTANCES` (2: blue + green) splits the HTTP share of the budget between the two colours.
+Each service logs the values it uses at startup (`docker compose logs budget postgres redis app-host-blue`).
 After changing the percentages: `docker compose up -d --force-recreate`.
-Under memory pressure the kernel kills the **worker first, then app-host**; Postgres and Redis are
+Under memory pressure the kernel kills the **worker first, then the app-hosts**; Postgres and Redis are
 protected (`oom_score_adj` -500). The static sizing (~75% of the budget) leaves headroom under
 MemoryHigh (35%) for page cache and the OS.
 
@@ -379,7 +518,7 @@ also consolidated into Postgres every 15 minutes, so at worst ~15 minutes of cou
 **Restore Postgres from a dump**
 
 ```bash
-docker compose stop app-host worker cloudflared
+sudo touch .update-state/paused && docker compose stop app-host-blue app-host-green worker cloudflared
 ```
 
 ```bash
@@ -387,7 +526,7 @@ docker compose exec -T postgres pg_restore -U apphost -d apphost --clean --if-ex
 ```
 
 ```bash
-docker compose up -d
+docker compose up -d && sudo rm -f .update-state/paused
 ```
 
 **Full restore from volume backups**: `docker compose down` (without `-v`), restore the files into
@@ -407,22 +546,24 @@ all keys decrypt, the ciphertext records its key id):
    echo "k2:$(openssl rand -base64 32)"
    ```
 
-2. Restart: `docker compose up -d app-host worker`. New tokens use `k2`; old ones still decrypt.
+2. Roll it out (rolling restart, no downtime): `scripts/auto-update.sh --force`. New tokens use
+   `k2`; old ones still decrypt.
 3. Re-encrypt everything with the active key:
 
    ```bash
-   docker compose exec app-host node dist/cli/keys-rotate.js
+   docker compose exec app-host-blue node dist/cli/keys-rotate.js
    ```
 
-4. When it reports `failed: 0`, remove `k1` from the ring and restart again. (Tokens also
+4. When it reports `failed: 0`, remove `k1` from the ring and roll out again (`scripts/auto-update.sh --force`). (Tokens also
    rotate naturally: expiring offline tokens are refreshed about every hour.)
 
 **Shopify client secret**: rotate it in the dashboard, update `<APP>_CLIENT_SECRET` in `.env`,
-`docker compose up -d app-host worker`. Session tokens, webhooks and proxy signatures signed with
+`scripts/auto-update.sh --force`. Session tokens, webhooks and proxy signatures signed with
 the old secret stop validating immediately; existing offline tokens remain valid.
 
 **Postgres / Redis passwords**: change them in the database (`ALTER USER apphost PASSWORD ...` /
-Redis config) and `.env`, then `docker compose up -d --force-recreate`.
+Redis config) and `.env`, then `docker compose up -d --force-recreate` (recreates everything: a
+short downtime).
 
 ---
 
@@ -440,8 +581,9 @@ Redis config) and `.env`, then `docker compose up -d --force-recreate`.
   Body size limit (`MAX_BODY_BYTES`). Per-batch and per-event caps on usage ingestion.
 - Security headers on every response (`nosniff`, HSTS, Referrer-Policy, restrictive CSP on
   non-HTML). **CORS is closed** (no `Access-Control-*` header anywhere; the front is same-origin).
-- Containers: no published ports, internal-only backend network, app containers read-only root
-  FS, all capabilities dropped, `no-new-privileges`, non-root user.
+- Containers: no published ports, internal-only backend network, app and proxy containers read-only
+  root FS, all capabilities dropped, `no-new-privileges`, non-root user. Caddy's admin API listens
+  on the proxy container's own loopback only (used for graceful reloads).
 - GDPR: the host stores **no customer-level personal data** (only shop-level aggregates), so
   `customers/data_request` / `customers/redact` are recorded and answered "no data held";
   `shop/redact` purges the shop's rows and Redis keys. Payloads are minimised to identifiers once
@@ -502,6 +644,9 @@ Local run: `docker compose -f docker-compose.test.yml up -d`, set `DATABASE_URL`
 | Containers OOM-killed           | `scripts/check-resources.sh` (`memory.events`); raise `APPHOST_MEMORY_PERCENT` in slice **and** `.env`                                                               |
 | Docker ignores the slice        | `docker info --format '{{.CgroupDriver}}'` must be `systemd`                                                                                                         |
 | Redis refuses writes (OOM)      | `noeviction` reached `maxmemory`: raise the memory percent; counters are never evicted by design                                                                     |
+| 502 from the tunnel             | is the tunnel's service `http://proxy:8080`? `docker compose ps proxy app-host-blue app-host-green`; `docker compose logs proxy`                                     |
+| Updates not applied             | `journalctl -u apphost-autoupdate`; "marked bad" = a rollout failed and was rolled back (see `.update-state/bad-images`); `.update-state/paused` exists?             |
+| `docker pull` denied (GHCR)     | the package is private: `sudo docker login ghcr.io` with a PAT that has `read:packages`, or make the package public                                                  |
 
 ---
 

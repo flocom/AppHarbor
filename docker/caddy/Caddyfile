@@ -1,0 +1,78 @@
+# Reverse proxy in front of the two app-host colours (blue/green) — zero-downtime updates.
+#
+#   cloudflared ──► proxy:8080 ──► app-host-blue:3000 / app-host-green:3000
+#
+# * Plain HTTP only: TLS is terminated by Cloudflare, and nothing but cloudflared (on the
+#   `edge` network) can reach this port. No port is published on the host.
+# * Active health checks on /healthz every second: an app-host that received SIGTERM answers
+#   503 to this probe while it drains (DRAIN_DELAY_MS, default 5s) and keeps serving everything
+#   else, so it leaves the rotation before it stops accepting connections.
+# * A request that cannot be delivered to one colour (connection refused, DNS gone while the
+#   container is being recreated) is retried on the other one for up to lb_try_duration.
+# * Client IP: Cloudflare sets CF-Connecting-IP, which the app uses for its rate limit; Caddy
+#   passes it through unchanged. X-Forwarded-For / -Proto from cloudflared are trusted (private
+#   ranges = the Docker networks) so the original values are kept and extended, not replaced.
+# * The admin API listens on the container's own loopback only (not reachable from any other
+#   container) so the config can be reloaded gracefully, without dropping connections:
+#     docker compose exec proxy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+#   scripts/auto-update.sh does this when this file changes. The whole docker/caddy/ directory
+#   is mounted (not just this file) so a `git pull` that replaces the file is visible inside.
+{
+	admin 127.0.0.1:2019
+	auto_https off
+	persist_config off
+	servers {
+		protocols h1
+		trusted_proxies static private_ranges
+	}
+	log {
+		output stderr
+		format json
+		level WARN
+	}
+}
+
+:8080 {
+	# Hard ceiling on request bodies; the app enforces its own MAX_BODY_BYTES (default 256 KiB)
+	# below this. Raise PROXY_MAX_BODY_SIZE if you raise MAX_BODY_BYTES above it.
+	request_body {
+		max_size {$PROXY_MAX_BODY_SIZE:8MB}
+	}
+
+	reverse_proxy app-host-blue:3000 app-host-green:3000 {
+		lb_policy round_robin
+		# Retry window for requests that could not reach a backend (dial errors): long enough to
+		# cover the gap while one colour is recreated, so the other one picks the request up.
+		lb_try_duration 15s
+		lb_try_interval 250ms
+
+		# Active health checks: a draining instance answers 503 to this probe (and only to it:
+		# it is recognised by the X-Drain-Probe header, so ordinary clients never see the drain)
+		# and is out of rotation within ~1s.
+		health_uri /healthz
+		health_headers {
+			X-Drain-Probe 1
+		}
+		health_interval 1s
+		health_timeout 2s
+		health_passes 1
+		health_fails 1
+
+		# Passive health checks: one failed connection takes a backend out for 10s.
+		# (Deliberately no `unhealthy_status 503`: /readyz legitimately answers 503 while
+		# Postgres/Redis are down, which would eject BOTH colours and turn a degraded datastore
+		# into a full outage. Draining is detected by the active check above.)
+		fail_duration 10s
+		max_fails 1
+
+		# Clients cannot impersonate the probe.
+		header_up -X-Drain-Probe
+
+		transport http {
+			dial_timeout 2s
+			# Shorter than the app's keep-alive timeout (Node default 5s) so Caddy never reuses
+			# a connection the backend is about to close.
+			keepalive 4s
+		}
+	}
+}

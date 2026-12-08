@@ -70,7 +70,7 @@ describe('app:new generator', () => {
     expect(toml).toContain('name = "My \\"Great\\" App"');
 
     expect(res.checklist).toContain('MY_APP_CLIENT_SECRET=');
-    expect(res.checklist).toContain('docker compose up -d app-host worker');
+    expect(res.checklist).toContain('scripts/auto-update.sh --force');
     expect(res.checklist).toContain('/apps/my-app');
     expect(res.publicUrlIsDefault).toBe(false);
   });

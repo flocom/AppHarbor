@@ -24,3 +24,4 @@ docker-compose*.yml
 # bind-mounted into their own containers by docker-compose.yml).
 docker/*
 !docker/entrypoint-node.sh
+.update-state

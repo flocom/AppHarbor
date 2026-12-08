@@ -1,18 +1,25 @@
 # Shopify App Host — production stack (Oracle Cloud ARM64 / any linux/arm64 or amd64 host).
 #
-#   docker compose up -d --build
+#   docker compose pull && docker compose up -d     # image published by CI on GHCR (APP_IMAGE)
+#   docker compose build && docker compose up -d    # or build it locally from this checkout
+#
+# Updates are applied by scripts/auto-update.sh (systemd timer, see scripts/install-autoupdate.sh):
+# it recreates app-host-blue, then app-host-green, one at a time behind the `proxy` (Caddy), so
+# one colour always serves. Do NOT use a plain `docker compose up -d` to roll out a new image or
+# an .env change: compose would recreate both colours at the same time (a few seconds of 502s).
 #
 # Design notes
 # * No published ports. The only way in is the Cloudflare Tunnel (cloudflared dials out to
-#   Cloudflare; the public hostname -> http://app-host:3000 route is set in the dashboard).
+#   Cloudflare; the public hostname -> http://proxy:8080 route is set in the dashboard).
+#   proxy (Caddy) load-balances app-host-blue/app-host-green with health checks and retries.
 # * No fixed per-container limits. The whole stack runs inside the systemd slice
 #   `shopify-apps.slice` (created by scripts/install-slice.sh) which caps the stack as a whole
 #   (MemoryHigh/MemoryMax/CPUQuota as a percentage of the machine). Docker must use the
 #   systemd cgroup driver for `cgroup_parent: shopify-apps.slice` to land in that slice.
 # * Inside the slice, each service is sized from the budget computed once at startup by the
 #   one-shot `budget` container (written to the `budget` volume as budget.env).
-# * oom_score_adj decides who dies first if the slice hits MemoryMax: worker, then app-host;
-#   postgres and redis are protected.
+# * oom_score_adj decides who dies first if the slice hits MemoryMax: worker, then the
+#   app-hosts; postgres, redis and the proxy are protected or neutral.
 #
 # Secrets/config come from ./.env (see .env.example). Compose also reads ./.env for the
 # ${VAR} interpolation below.
@@ -25,11 +32,16 @@ x-logging: &logging
     max-size: '10m'
     max-file: '3'
 
+# One image for budget, app-host-blue/green and worker. `docker compose pull` fetches it from
+# the registry; `docker compose build` builds it locally under the same name. pull_policy
+# `missing`: `up` never pulls or builds on its own when the image is present, so what runs only
+# changes when scripts/auto-update.sh (or you) pull/build explicitly.
 x-app-image: &app-image
+  image: ${APP_IMAGE:-ghcr.io/flocom/appharbor:latest}
+  pull_policy: missing
   build:
     context: .
     dockerfile: Dockerfile
-  image: shopify-app-host:local
 
 services:
   # ---------------------------------------------------------------------------
@@ -46,6 +58,8 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       APPHOST_MEMORY_PERCENT: ${APPHOST_MEMORY_PERCENT:-40}
       APPHOST_CPU_PERCENT: ${APPHOST_CPU_PERCENT:-50}
+      # app-host-blue + app-host-green: the HTTP share of the budget is split between them.
+      APP_HOST_INSTANCES: ${APP_HOST_INSTANCES:-2}
     volumes:
       - budget:/run/budget
     network_mode: none
@@ -127,15 +141,24 @@ services:
           memory: 32M
     logging: *logging
 
-  app-host:
+  # ---------------------------------------------------------------------------
+  # Two identical app-host instances ("colours"). Both serve traffic through the proxy; an
+  # update recreates them one after the other so the other colour keeps serving.
+  # On SIGTERM an instance drains: /healthz -> 503 (the proxy stops routing to it within ~1s),
+  # then after DRAIN_DELAY_MS it stops accepting connections and lets in-flight requests finish
+  # (at most SHUTDOWN_TIMEOUT_MS). stop_grace_period must exceed the sum of both.
+  # The primary process applies SQL migrations at boot under an advisory lock: migrations must
+  # be backward compatible (expand/contract), the other colour still runs the previous code.
+  # ---------------------------------------------------------------------------
+  app-host-blue: &app-host
     <<: *app-image
     command: ['server']
     init: true
     env_file: [.env]
-    environment:
+    environment: &app-host-env
       NODE_ENV: production
       APPS_DIR: /app/apps
-      SERVICE_NAME: app-host
+      SERVICE_NAME: app-host-blue
       # Built from the passwords so they are defined once in .env (use hex/alphanumeric passwords).
       DATABASE_URL: postgres://apphost:${POSTGRES_PASSWORD}@postgres:5432/apphost
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
@@ -147,25 +170,28 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ['no-new-privileges:true']
-    # backend: postgres/redis (no internet). edge: egress to Shopify APIs + reachable by cloudflared.
+    # backend: postgres/redis (no internet). edge: egress to Shopify APIs + reachable by the proxy.
     networks: [backend, edge]
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-    stop_grace_period: 30s
+    # > DRAIN_DELAY_MS (5s) + SHUTDOWN_TIMEOUT_MS (20s) + margin.
+    stop_grace_period: 40s
     healthcheck:
-      # Slim image has no curl/wget: use Node's built-in fetch.
+      # Slim image has no curl/wget: use Node's built-in fetch. Short interval and few retries
+      # so a crashed/draining instance turns unhealthy fast (the update script waits on this).
       test:
         - CMD
         - node
         - -e
-        - "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/healthz',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 60s
+        - "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/healthz',{signal:AbortSignal.timeout(3000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
+      interval: 5s
+      timeout: 4s
+      retries: 2
+      start_period: 90s
+      start_interval: 2s
     restart: unless-stopped
     cgroup_parent: shopify-apps.slice
     oom_score_adj: 500
@@ -173,6 +199,58 @@ services:
       resources:
         reservations:
           memory: 128M
+    logging: *logging
+
+  app-host-green:
+    <<: *app-host
+    environment:
+      <<: *app-host-env
+      SERVICE_NAME: app-host-green
+
+  # ---------------------------------------------------------------------------
+  # Reverse proxy (Caddy): the single entry point for cloudflared. Round-robins the two
+  # app-host colours with active health checks on /healthz and retries requests that could not
+  # be delivered to one colour on the other one. Config: docker/caddy/Caddyfile.
+  # ---------------------------------------------------------------------------
+  proxy:
+    image: caddy:2-alpine
+    user: '65534:65534'
+    environment:
+      PROXY_MAX_BODY_SIZE: ${PROXY_MAX_BODY_SIZE:-8MB}
+    volumes:
+      # Directory (not single-file) bind mount: `git pull` replaces the file with a new inode,
+      # which a single-file mount would never see, so `caddy reload` would keep the old config.
+      - ./docker/caddy:/etc/caddy:ro
+    tmpfs:
+      - /data:size=8m,uid=65534,gid=65534,mode=0700
+      - /config:size=8m,uid=65534,gid=65534,mode=0700
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    # Same network as cloudflared and the app-hosts; no published port.
+    networks: [edge]
+    depends_on:
+      # First boot only: start routing once both colours are up. The update script recreates
+      # the colours with --no-deps, which never touches the proxy.
+      app-host-blue:
+        condition: service_healthy
+      app-host-green:
+        condition: service_healthy
+    stop_grace_period: 20s
+    healthcheck:
+      # Caddy's own liveness through its loopback-only admin API (independent of the backends).
+      test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:2019/reverse_proxy/upstreams']
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    cgroup_parent: shopify-apps.slice
+    oom_score_adj: 0
+    deploy:
+      resources:
+        reservations:
+          memory: 16M
     logging: *logging
 
   worker:
@@ -201,11 +279,14 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      # app-host applies the SQL migrations at boot (advisory lock) before it reports
-      # healthy; waiting for it avoids the worker starting against an empty schema.
-      app-host:
+      # The app-host primary applies the SQL migrations at boot (advisory lock) before it
+      # reports healthy; waiting for it avoids the worker starting against an empty schema on
+      # first boot. The update script recreates services with --no-deps, so recreating
+      # app-host-blue never restarts the worker (and vice versa).
+      app-host-blue:
         condition: service_healthy
-    stop_grace_period: 30s
+    # The worker waits for running jobs on SIGTERM (at most SHUTDOWN_TIMEOUT_MS, 20s).
+    stop_grace_period: 40s
     healthcheck:
       # The worker touches /tmp/worker-heartbeat every 30s; healthy if younger than 120s.
       test:
@@ -217,6 +298,7 @@ services:
       timeout: 10s
       retries: 3
       start_period: 90s
+      start_interval: 5s
     restart: unless-stopped
     cgroup_parent: shopify-apps.slice
     oom_score_adj: 800
@@ -235,7 +317,7 @@ services:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?CLOUDFLARE_TUNNEL_TOKEN must be set in .env}
     networks: [edge]
     depends_on:
-      app-host:
+      proxy:
         condition: service_healthy
     healthcheck:
       # The image is distroless (no shell/curl). `cloudflared tunnel ready` (cloudflared
@@ -262,7 +344,7 @@ networks:
   # Postgres/Redis live here only: no route to the internet, no published ports.
   backend:
     internal: true
-  # Egress (Shopify APIs, Cloudflare edge) and the cloudflared -> app-host hop.
+  # Egress (Shopify APIs, Cloudflare edge) and the cloudflared -> proxy -> app-host hops.
   edge: {}
 
 volumes:

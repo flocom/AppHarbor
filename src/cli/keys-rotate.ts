@@ -1,7 +1,8 @@
 /**
  * Re-encrypt every stored token with the ACTIVE key (first entry of TOKEN_ENCRYPTION_KEYS).
  * Rotation procedure (README "Key rotation"):
- *   1. Prepend a new key: TOKEN_ENCRYPTION_KEYS="k2:<new>,k1:<old>", restart app-host + worker.
+ *   1. Prepend a new key: TOKEN_ENCRYPTION_KEYS="k2:<new>,k1:<old>", then roll it out with
+ *      `scripts/auto-update.sh --force` (restarts app-host-blue/green + worker one at a time).
  *   2. Run `npm run keys:rotate` (or `node dist/cli/keys-rotate.js` in the container).
  *   3. When it reports 0 tokens left on old keys, remove k1 from the ring and restart.
  */

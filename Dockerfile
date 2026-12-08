@@ -5,10 +5,14 @@
 # builds natively on Oracle Cloud Ampere (arm64) hosts. No native addons are required.
 #
 # Stages: deps (all deps) -> build (tsc -> dist/) -> prod-deps (runtime deps only) -> runtime.
+#
+# Cross-builds: deps/build/prod-deps run on the BUILD platform ($BUILDPLATFORM) because their
+# output is architecture-independent (plain JS, no native addons), so a multi-arch CI build
+# (linux/amd64 + linux/arm64) only emulates the tiny runtime stage under QEMU.
 
 ARG NODE_IMAGE=node:22-bookworm-slim
 
-FROM ${NODE_IMAGE} AS base
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS base
 WORKDIR /app
 ENV NPM_CONFIG_UPDATE_NOTIFIER=false \
     NPM_CONFIG_FUND=false \
@@ -31,9 +35,13 @@ FROM base AS prod-deps
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev
 
-# --- runtime ---
-FROM base AS runtime
-ENV NODE_ENV=production \
+# --- runtime (target platform) ---
+FROM ${NODE_IMAGE} AS runtime
+WORKDIR /app
+ENV NPM_CONFIG_UPDATE_NOTIFIER=false \
+    NPM_CONFIG_FUND=false \
+    NPM_CONFIG_AUDIT=false \
+    NODE_ENV=production \
     PORT=3000 \
     APPS_DIR=/app/apps
 

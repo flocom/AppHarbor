@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { setupIntegration, settle, SHOP } from './setup.js';
 import { maintenanceJob } from '../../src/jobs/index.js';
-import { resetLifecycleForTests, startDraining } from '../../src/lib/lifecycle.js';
+import { DRAIN_PROBE_HEADER, resetLifecycleForTests, startDraining } from '../../src/lib/lifecycle.js';
 
 /** Simulated install -> uninstall webhook -> shop/redact purge. */
 describe('install / uninstall / GDPR purge', () => {
@@ -21,10 +21,16 @@ describe('install / uninstall / GDPR purge', () => {
   it('reports draining on SIGTERM so the proxy takes the instance out of rotation', async () => {
     startDraining();
     try {
-      const h = await t.http.request('/healthz');
+      const probe = { headers: { [DRAIN_PROBE_HEADER]: '1' } };
+      const h = await t.http.request('/healthz', probe);
       expect(h.status).toBe(503);
       expect(h.headers.get('connection')).toBe('close');
-      expect((await t.http.request('/readyz')).status).toBe(503);
+      expect((await t.http.request('/readyz', probe)).status).toBe(503);
+      // Everyone else still sees a working instance while the proxy takes it out of rotation.
+      const pub = await t.http.request('/healthz');
+      expect(pub.status).toBe(200);
+      expect(pub.headers.get('connection')).toBe('close');
+      expect((await t.http.request('/readyz')).status).toBe(200);
     } finally {
       resetLifecycleForTests();
     }
