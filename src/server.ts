@@ -7,6 +7,7 @@ import { logger } from './lib/logger.js';
 import { closeContext, createContext, mirrorApps } from './bootstrap.js';
 import { buildHttpApp } from './http/app.js';
 import { migrate } from './db/migrate.js';
+import { sleep, startDraining } from './lib/lifecycle.js';
 
 const MIGRATIONS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'migrations');
 
@@ -47,9 +48,16 @@ async function primary(): Promise<void> {
   });
   let shuttingDown = false;
   const stop = () => {
+    if (shuttingDown) return;
     shuttingDown = true;
+    logger.info('primary: draining http workers');
+    // Every worker drains on its own (healthz 503, then close); exit once they are all gone.
     for (const w of Object.values(cluster.workers ?? {})) w?.process.kill('SIGTERM');
-    setTimeout(() => process.exit(0), 10_000).unref();
+    const check = setInterval(() => {
+      if (Object.keys(cluster.workers ?? {}).length === 0) process.exit(0);
+    }, 200);
+    check.unref();
+    setTimeout(() => process.exit(0), e.DRAIN_DELAY_MS + e.SHUTDOWN_TIMEOUT_MS + 2000).unref();
   };
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
@@ -71,13 +79,32 @@ async function serveHttp(): Promise<void> {
       'http server listening',
     ),
   );
-  const shutdown = () => {
-    logger.info({ pid: process.pid }, 'shutting down http server');
-    server.close(() => void closeContext(ctx).then(() => process.exit(0)));
-    setTimeout(() => process.exit(0), 8000).unref();
+  let stopping = false;
+  const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
+    const { DRAIN_DELAY_MS, SHUTDOWN_TIMEOUT_MS } = ctx.env;
+    // Hard cap: never hang a deploy.
+    setTimeout(() => {
+      logger.warn({ pid: process.pid }, 'graceful shutdown timed out; exiting');
+      process.exit(0);
+    }, DRAIN_DELAY_MS + SHUTDOWN_TIMEOUT_MS).unref();
+    // 1. Drain: /healthz -> 503, keep serving while the proxy takes us out of rotation.
+    startDraining();
+    logger.info({ pid: process.pid, drain_ms: DRAIN_DELAY_MS }, 'draining http server');
+    await sleep(DRAIN_DELAY_MS);
+    // 2. Stop accepting connections, let in-flight requests finish, drop idle keep-alives.
+    await new Promise<void>((done) => {
+      server.close(() => done());
+      const s = server as unknown as { closeIdleConnections?: () => void };
+      s.closeIdleConnections?.();
+    });
+    await closeContext(ctx).catch(() => undefined);
+    logger.info({ pid: process.pid }, 'http server stopped');
+    process.exit(0);
   };
-  process.on('SIGTERM', shutdown);
-  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', () => void shutdown());
+  process.on('SIGINT', () => void shutdown());
 }
 
 if (cluster.isPrimary) {

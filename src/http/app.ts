@@ -9,11 +9,17 @@ import { apiRoutes } from './routes/api.js';
 import { webhookRoutes } from './routes/webhooks.js';
 import { proxyRoutes } from './routes/proxy.js';
 import { staticRoutes } from './routes/static.js';
+import { isDraining } from '../lib/lifecycle.js';
 
 export function buildHttpApp(ctx: Ctx) {
   const app = new Hono<HonoEnv>();
 
   app.use('*', requestContext);
+  // While draining, ask keep-alive clients (the reverse proxy) to reconnect elsewhere.
+  app.use('*', async (c, next) => {
+    await next();
+    if (isDraining()) c.header('Connection', 'close');
+  });
   app.use('*', securityHeaders);
   app.use(
     '*',
@@ -23,8 +29,11 @@ export function buildHttpApp(ctx: Ctx) {
     }),
   );
 
-  app.get('/healthz', (c) => c.json({ ok: true }));
+  app.get('/healthz', (c) =>
+    isDraining() ? c.json({ ok: false, draining: true }, 503) : c.json({ ok: true }),
+  );
   app.get('/readyz', async (c) => {
+    if (isDraining()) return c.json({ ok: false, draining: true }, 503);
     const checks: Record<string, string> = {};
     try {
       await sql`select 1`.execute(ctx.db);

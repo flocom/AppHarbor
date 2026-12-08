@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { setupIntegration, settle, SHOP } from './setup.js';
 import { maintenanceJob } from '../../src/jobs/index.js';
+import { resetLifecycleForTests, startDraining } from '../../src/lib/lifecycle.js';
 
 /** Simulated install -> uninstall webhook -> shop/redact purge. */
 describe('install / uninstall / GDPR purge', () => {
@@ -15,6 +16,19 @@ describe('install / uninstall / GDPR purge', () => {
     const r = await t.http.request('/readyz');
     expect(r.status).toBe(200);
     expect(await r.json()).toMatchObject({ ok: true, checks: { postgres: 'ok', redis: 'ok' } });
+  });
+
+  it('reports draining on SIGTERM so the proxy takes the instance out of rotation', async () => {
+    startDraining();
+    try {
+      const h = await t.http.request('/healthz');
+      expect(h.status).toBe(503);
+      expect(h.headers.get('connection')).toBe('close');
+      expect((await t.http.request('/readyz')).status).toBe(503);
+    } finally {
+      resetLifecycleForTests();
+    }
+    expect((await t.http.request('/healthz')).status).toBe(200);
   });
 
   it('serves the embedded front with frame-ancestors CSP', async () => {

@@ -3,6 +3,7 @@ import { Cron } from 'croner';
 import type { Ctx } from './context.js';
 import { logger } from './lib/logger.js';
 import { acquireLock } from './lib/redis.js';
+import { sleep } from './lib/lifecycle.js';
 import { closeContext, createContext, mirrorApps } from './bootstrap.js';
 import { consolidateJob, maintenanceJob, monthlyResetJob, quotaJob, retentionJob } from './jobs/index.js';
 
@@ -10,7 +11,21 @@ process.env.SERVICE_NAME ??= 'worker';
 const HEARTBEAT = '/tmp/worker-heartbeat';
 
 /** Run a job under a cluster-wide Redis lock so two workers never run it concurrently. */
+const running = new Set<Promise<void>>();
+let stopping = false;
+
 async function runLocked(ctx: Ctx, name: string, ttlMs: number, fn: () => Promise<unknown>) {
+  if (stopping) return;
+  const p = runLockedInner(ctx, name, ttlMs, fn);
+  running.add(p);
+  try {
+    await p;
+  } finally {
+    running.delete(p);
+  }
+}
+
+async function runLockedInner(ctx: Ctx, name: string, ttlMs: number, fn: () => Promise<unknown>) {
   const release = await acquireLock(ctx.redis, `lock:job:${name}`, ttlMs);
   if (!release) {
     logger.info({ job: name }, 'job already running elsewhere; skipped');
@@ -84,10 +99,19 @@ async function main() {
   }
 
   const shutdown = async () => {
-    logger.info('worker shutting down');
+    if (stopping) return;
+    stopping = true;
+    logger.info({ running_jobs: running.size }, 'worker shutting down');
     jobs.forEach((j) => j.stop());
     clearInterval(hb);
-    await closeContext(ctx);
+    // Let running jobs finish (they are idempotent, but finishing avoids redoing work).
+    const timeout = sleep(ctx.env.SHUTDOWN_TIMEOUT_MS).then(() => 'timeout' as const);
+    const outcome = await Promise.race([
+      Promise.allSettled([...running]).then(() => 'done' as const),
+      timeout,
+    ]);
+    if (outcome === 'timeout') logger.warn({ running_jobs: running.size }, 'jobs still running at shutdown');
+    await closeContext(ctx).catch(() => undefined);
     process.exit(0);
   };
   process.on('SIGTERM', () => void shutdown());

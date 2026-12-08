@@ -35,6 +35,13 @@ export const EnvSchema = z.object({
   /** Number of HTTP worker processes (cluster). 0 = derive from BUDGET_CPU. */
   APP_HOST_WORKERS: z.coerce.number().int().min(0).default(0),
   BUDGET_CPU: z.coerce.number().positive().optional(),
+  /**
+   * Graceful shutdown: how long a process keeps serving (with /healthz = 503) after SIGTERM so the
+   * reverse proxy can take it out of rotation before it stops accepting connections.
+   */
+  DRAIN_DELAY_MS: z.coerce.number().int().min(0).default(5000),
+  /** Hard cap on graceful shutdown (in-flight requests / running jobs), after the drain delay. */
+  SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().positive().default(20_000),
   /** Run quota/consolidation crons in the worker process. */
   CRON_ENABLED: bool.default(true),
   /** Days after which GDPR requests must be completed (Shopify: 30 days). */

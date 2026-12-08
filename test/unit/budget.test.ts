@@ -11,12 +11,14 @@ describe('resource budget', () => {
     expect(b.PG_SHARED_BUFFERS_MB).toBe(Math.floor(b.BUDGET_MEM_MB * 0.25));
     expect(b.PG_EFFECTIVE_CACHE_SIZE_MB).toBe(Math.floor(b.BUDGET_MEM_MB * 0.5));
     expect(b.REDIS_MAXMEMORY_MB).toBe(Math.floor(b.BUDGET_MEM_MB * 0.1));
-    expect(b.APP_HOST_WORKERS).toBe(2);
-    // Everything together stays within the budget.
+    // 2 CPUs split across the blue/green app-host instances.
+    expect(b.APP_HOST_INSTANCES).toBe(2);
+    expect(b.APP_HOST_WORKERS).toBe(1);
+    // Everything together stays within the budget (both instances running at once).
     const total =
       b.PG_SHARED_BUFFERS_MB +
       b.REDIS_MAXMEMORY_MB +
-      b.APP_HOST_MAX_OLD_SPACE_MB * b.APP_HOST_WORKERS +
+      b.APP_HOST_MAX_OLD_SPACE_MB * b.APP_HOST_WORKERS * b.APP_HOST_INSTANCES +
       b.WORKER_MAX_OLD_SPACE_MB;
     expect(total).toBeLessThan(b.BUDGET_MEM_MB);
   });
@@ -38,7 +40,24 @@ describe('resource budget', () => {
     expect(huge.PG_SHARED_BUFFERS_MB).toBe(8192);
     expect(huge.PG_MAX_CONNECTIONS).toBe(200);
     expect(huge.APP_HOST_WORKERS).toBe(8);
-    expect(huge.PG_POOL_MAX * (huge.APP_HOST_WORKERS + 1)).toBeLessThan(huge.PG_MAX_CONNECTIONS);
+    expect(huge.PG_POOL_MAX * (huge.APP_HOST_WORKERS * huge.APP_HOST_INSTANCES + 1)).toBeLessThan(
+      huge.PG_MAX_CONNECTIONS,
+    );
+  });
+
+  it('splits the HTTP share across app-host instances', () => {
+    const one = computeBudget({
+      hostMemBytes: 24 * GB,
+      hostCpus: 4,
+      memoryPercent: 40,
+      cpuPercent: 100,
+      appHostInstances: 1,
+    });
+    const two = computeBudget({ hostMemBytes: 24 * GB, hostCpus: 4, memoryPercent: 40, cpuPercent: 100 });
+    expect(one.APP_HOST_WORKERS).toBe(4);
+    expect(two.APP_HOST_WORKERS).toBe(2);
+    expect(two.APP_HOST_MAX_OLD_SPACE_MB).toBe(one.APP_HOST_MAX_OLD_SPACE_MB);
+    expect(two.PG_POOL_MAX * (2 * 2 + 1)).toBeLessThan(two.PG_MAX_CONNECTIONS);
   });
 
   it('validates input and renders an env file', () => {

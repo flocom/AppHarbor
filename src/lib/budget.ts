@@ -9,6 +9,11 @@ export interface BudgetInput {
   hostCpus: number;
   memoryPercent: number; // e.g. 40
   cpuPercent: number; // e.g. 50
+  /**
+   * Number of app-host containers running side by side (blue/green for zero-downtime updates).
+   * The HTTP share of the budget is split between them. Default 2.
+   */
+  appHostInstances?: number;
 }
 
 export interface Budget {
@@ -25,6 +30,7 @@ export interface Budget {
   PG_MAX_CONNECTIONS: number;
   PG_MAX_WORKER_PROCESSES: number;
   REDIS_MAXMEMORY_MB: number;
+  APP_HOST_INSTANCES: number;
   APP_HOST_WORKERS: number;
   APP_HOST_MAX_OLD_SPACE_MB: number;
   WORKER_MAX_OLD_SPACE_MB: number;
@@ -56,13 +62,16 @@ export function computeBudget(input: BudgetInput): Budget {
   // Redis: ~10%, noeviction (usage counters must never be evicted).
   const redisMax = clamp(Math.floor(budgetMem * 0.1), 32, 4096);
 
-  // Node: HTTP workers by CPU budget; heap is a share of the budget split across workers.
-  const workers = clamp(Math.floor(budgetCpu), 1, 8);
+  // Node: HTTP workers by CPU budget, split across the app-host instances (blue/green);
+  // heap is a share of the budget split across every HTTP process.
+  const instances = clamp(Math.floor(input.appHostInstances ?? 2), 1, 4);
+  const workers = clamp(Math.floor(budgetCpu / instances), 1, 8);
+  const httpProcs = workers * instances;
   const nodeShare = budgetMem * 0.4; // app-host 30% + worker 10%, the rest is Postgres/Redis/OS slack
-  const appHostHeap = clamp(Math.floor((nodeShare * 0.75) / workers), 64, 2048);
+  const appHostHeap = clamp(Math.floor((nodeShare * 0.75) / httpProcs), 64, 2048);
   const workerHeap = clamp(Math.floor(nodeShare * 0.25), 64, 1024);
-  // Keep total pool connections well under max_connections (app-host workers + worker process).
-  const poolMax = clamp(Math.floor((maxConnections * 0.6) / (workers + 1)), 2, 20);
+  // Keep total pool connections well under max_connections (every HTTP process + worker).
+  const poolMax = clamp(Math.floor((maxConnections * 0.6) / (httpProcs + 1)), 2, 20);
 
   return {
     HOST_MEM_MB: hostMemMb,
@@ -78,6 +87,7 @@ export function computeBudget(input: BudgetInput): Budget {
     PG_MAX_CONNECTIONS: maxConnections,
     PG_MAX_WORKER_PROCESSES: pgWorkers,
     REDIS_MAXMEMORY_MB: redisMax,
+    APP_HOST_INSTANCES: instances,
     APP_HOST_WORKERS: workers,
     APP_HOST_MAX_OLD_SPACE_MB: appHostHeap,
     WORKER_MAX_OLD_SPACE_MB: workerHeap,

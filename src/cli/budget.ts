@@ -30,6 +30,7 @@ const budget = computeBudget({
   hostCpus: Number(process.env.HOST_CPUS_OVERRIDE ?? 0) || availableParallelism(),
   memoryPercent: pct('APPHOST_MEMORY_PERCENT', 40),
   cpuPercent: pct('APPHOST_CPU_PERCENT', 50),
+  appHostInstances: Number(process.env.APP_HOST_INSTANCES ?? 2) || 2,
 });
 
 const outIdx = process.argv.indexOf('--out');
