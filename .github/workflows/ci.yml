@@ -174,8 +174,11 @@ jobs:
           # Weekly run: build the dependency-update commit that was just pushed.
           ref: ${{ needs.commit-deps.outputs.sha || github.sha }}
 
-      - name: Image name (lowercase)
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/appharbor" >> "$GITHUB_ENV"
+      - name: Image name (lowercase) and built revision
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/appharbor" >> "$GITHUB_ENV"
+          echo "REV=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "REV_SHORT=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
 
       - uses: docker/setup-qemu-action@v3
 
@@ -190,19 +193,18 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          context: git # tags from the checked-out commit (the weekly update commit when there is one)
           images: ${{ env.IMAGE }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=ref,event=branch
-            type=sha,prefix=sha-,format=short
+            type=raw,value=sha-${{ env.REV_SHORT }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
           labels: |
             org.opencontainers.image.title=appharbor
             org.opencontainers.image.description=Shopify App Host (app-host, worker, budget)
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ needs.commit-deps.outputs.sha || github.sha }}
+            org.opencontainers.image.revision=${{ env.REV }}
 
       - id: build
         uses: docker/build-push-action@v6
