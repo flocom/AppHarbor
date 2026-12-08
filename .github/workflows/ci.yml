@@ -170,7 +170,7 @@ jobs:
           exit-code: '1'
           format: table
 
-      - uses: sigstore/cosign-installer@v4
+      - uses: sigstore/cosign-installer@v4.1.4
 
       # Servers refuse any image whose signature does not come from this workflow.
       - name: Sign image (keyless)
