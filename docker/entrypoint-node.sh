@@ -3,6 +3,7 @@
 #
 #   entrypoint-node.sh server   -> node --max-old-space-size=$APP_HOST_MAX_OLD_SPACE_MB dist/server.js
 #   entrypoint-node.sh worker   -> node --max-old-space-size=$WORKER_MAX_OLD_SPACE_MB   dist/worker.js
+#   entrypoint-node.sh console  -> node --max-old-space-size=$CONSOLE_MAX_OLD_SPACE_MB  dist/console/server.js
 #   entrypoint-node.sh <cmd...> -> exec <cmd...> unchanged (e.g. `node dist/cli/migrate.js`)
 #
 # Reads the resource budget computed by the one-shot `budget` container from
@@ -53,6 +54,12 @@ export PG_POOL_MAX UV_THREADPOOL_SIZE APP_HOST_WORKERS BUDGET_CPU
 case $ROLE in
   server) heap=$APP_HOST_MAX_OLD_SPACE_MB script=dist/server.js ;;
   worker) heap=$WORKER_MAX_OLD_SPACE_MB script=dist/worker.js ;;
+  console)
+    # The admin console is a small, low-traffic service: its own heap cap and a tiny pool.
+    heap=$(int_or "${CONSOLE_MAX_OLD_SPACE_MB:-}" 128) script=dist/console/server.js
+    PG_POOL_MAX=$(int_or "${CONSOLE_PG_POOL_MAX:-}" 3)
+    export PG_POOL_MAX
+    ;;
   *) exec "$@" ;;
 esac
 

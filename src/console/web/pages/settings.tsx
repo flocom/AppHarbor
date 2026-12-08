@@ -1,0 +1,557 @@
+import { startRegistration } from '@simplewebauthn/browser';
+import { useState } from 'preact/hooks';
+import { ApiError, del, errorMessage, get, patch, post, put } from '../api';
+import {
+  ActionButton,
+  Badge,
+  Card,
+  CopyButton,
+  Empty,
+  ErrorBox,
+  Field,
+  Loading,
+  Modal,
+  PageHeader,
+  Time,
+  toast,
+  toastError,
+  useData,
+} from '../ui';
+
+type RegOptions = Parameters<typeof startRegistration>[0]['optionsJSON'];
+
+interface GithubStatus {
+  configured: boolean;
+  valid: boolean | null;
+  login: string | null;
+  expiresAt: string | null;
+  tokenType?: string | null;
+  scopes?: string[] | null;
+  repoCount?: number | null;
+  checkedAt?: string | null;
+  error?: string | null;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+interface Admin {
+  id: string;
+  email: string;
+  display_name: string;
+  created_at: string;
+  disabled_at: string | null;
+  passkeys: number;
+  last_seen_at: string | null;
+  me: boolean;
+}
+interface Passkey {
+  id: string;
+  name: string;
+  transports: string[] | null;
+  created_at: string;
+  last_used_at: string | null;
+}
+interface SessionRow {
+  id: string;
+  current: boolean;
+  created_at: string;
+  expires_at: string;
+  last_seen_at: string;
+  ip: string | null;
+  user_agent: string | null;
+}
+
+function tokenError(reason: string | null | undefined) {
+  return reason ? `Validation failed: ${reason}.` : 'The token could not be validated.';
+}
+
+function GithubCard() {
+  const { data, error, reload } = useData(() => get<GithubStatus>('/settings/github'), []);
+  const [token, setToken] = useState('');
+  const [editing, setEditing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const save = async (e: Event) => {
+    e.preventDefault();
+    setBusy(true);
+    setFormError(null);
+    try {
+      await put('/settings/github', { token: token.trim() });
+      setToken('');
+      setEditing(false);
+      toast('GitHub token saved.');
+      await reload();
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'github_token_invalid')
+        setFormError(tokenError(err.data.reason as string));
+      else setFormError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const expiring = data?.expiresAt ? new Date(data.expiresAt).getTime() - Date.now() < 7 * 86_400_000 : false;
+  return (
+    <Card title="GitHub access" class="span-3">
+      <ErrorBox error={error} />
+      {!data ? (
+        <Loading />
+      ) : (
+        <>
+          {data.configured ? (
+            <dl class="kv kv-compact">
+              <dt>Status</dt>
+              <dd>
+                {data.valid === true && <Badge tone="ok">valid</Badge>}
+                {data.valid === false && <Badge tone="bad">invalid</Badge>}
+                {data.valid === null && <Badge>not checked</Badge>}
+                {data.valid === false && <span class="error-text"> {tokenError(data.error)}</span>}
+              </dd>
+              <dt>Owner</dt>
+              <dd>{data.login ? <code>{data.login}</code> : '—'}</dd>
+              <dt>Token type</dt>
+              <dd>{data.tokenType ?? '—'}</dd>
+              <dt>Expires</dt>
+              <dd>
+                {data.expiresAt ? (
+                  <>
+                    <Time at={data.expiresAt} /> {expiring && <Badge tone="warn">soon</Badge>}
+                  </>
+                ) : (
+                  'no expiry reported'
+                )}
+              </dd>
+              <dt>Scopes</dt>
+              <dd>
+                {data.scopes?.length
+                  ? data.scopes.join(', ')
+                  : 'fine-grained token (permissions set on GitHub)'}
+              </dd>
+              <dt>Last checked</dt>
+              <dd>
+                <Time at={data.checkedAt ?? null} />
+              </dd>
+              <dt>Updated</dt>
+              <dd>
+                <Time at={data.updatedAt ?? null} />{' '}
+                {data.updatedBy && <>by {data.updatedBy.replace(/^console:/, '')}</>}
+              </dd>
+            </dl>
+          ) : (
+            <div class="alert alert-warning">
+              No GitHub token is configured. The deployer cannot clone private repositories and the repository
+              picker is empty until you add one.
+            </div>
+          )}
+          <p class="muted small">
+            Use a fine-grained personal access token limited to the repositories you deploy, with read-only{' '}
+            <em>Contents</em> and <em>Metadata</em> permissions. The token is encrypted at rest and is never
+            shown again.
+          </p>
+          {editing ? (
+            <form class="stack" onSubmit={save}>
+              <Field label="New token" hint="Starts with github_pat_ or ghp_. Saving asks for your passkey.">
+                <input
+                  type="password"
+                  autoComplete="off"
+                  spellcheck={false}
+                  value={token}
+                  required
+                  onInput={(e) => setToken((e.target as HTMLInputElement).value)}
+                />
+              </Field>
+              {formError && (
+                <p class="error-text" role="alert">
+                  {formError}
+                </p>
+              )}
+              <div class="form-actions">
+                <button
+                  type="button"
+                  class="btn"
+                  onClick={() => {
+                    setEditing(false);
+                    setToken('');
+                    setFormError(null);
+                  }}
+                >
+                  Cancel
+                </button>
+                <button type="submit" class="btn btn-primary" disabled={busy || !token.trim()}>
+                  {busy ? 'Validating…' : 'Validate and save'}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <div class="form-actions">
+              <button type="button" class="btn btn-primary" onClick={() => setEditing(true)}>
+                {data.configured ? 'Replace token' : 'Add token'}
+              </button>
+              {data.configured && (
+                <>
+                  <ActionButton
+                    onClick={async () => {
+                      await post('/settings/github/check');
+                      await reload();
+                    }}
+                    success="Token checked."
+                  >
+                    Check now
+                  </ActionButton>
+                  <ActionButton
+                    class="btn-danger"
+                    onClick={async () => {
+                      if (!confirm('Remove the GitHub token? Deployments of private repositories will fail.'))
+                        return;
+                      await del('/settings/github');
+                      await reload();
+                    }}
+                    success="GitHub token removed."
+                  >
+                    Remove
+                  </ActionButton>
+                </>
+              )}
+            </div>
+          )}
+        </>
+      )}
+    </Card>
+  );
+}
+
+function InviteForm({ onDone }: { onDone: () => void }) {
+  const [email, setEmail] = useState('');
+  const [name, setName] = useState('');
+  const [link, setLink] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  if (link)
+    return (
+      <div class="stack">
+        <div class="alert alert-info">
+          Send this one-time link to <strong>{email}</strong> through a trusted channel. It expires in 15
+          minutes and is shown only once. They must also be allowed by the Cloudflare Access policy.
+        </div>
+        <code class="secret-box">{link}</code>
+        <div class="form-actions">
+          <CopyButton text={link} label="Copy link" />
+          <button type="button" class="btn btn-primary" onClick={onDone}>
+            Done
+          </button>
+        </div>
+      </div>
+    );
+  return (
+    <form
+      class="stack"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        setBusy(true);
+        try {
+          const r = await post<{ link: string }>('/admins/invite', {
+            email: email.trim(),
+            display_name: name.trim(),
+          });
+          setLink(r.link);
+        } catch (err) {
+          toastError(err);
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      <Field label="Email" hint="Must match the email Cloudflare Access reports for them.">
+        <input
+          type="email"
+          required
+          value={email}
+          autoComplete="off"
+          onInput={(e) => setEmail((e.target as HTMLInputElement).value)}
+        />
+      </Field>
+      <Field label="Display name">
+        <input
+          required
+          maxLength={80}
+          value={name}
+          onInput={(e) => setName((e.target as HTMLInputElement).value)}
+        />
+      </Field>
+      <div class="form-actions">
+        <button type="button" class="btn" onClick={onDone}>
+          Cancel
+        </button>
+        <button type="submit" class="btn btn-primary" disabled={busy}>
+          Create invitation
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function AdminsCard() {
+  const { data, error, reload } = useData(() => get<Admin[]>('/admins'), []);
+  const [inviting, setInviting] = useState(false);
+  return (
+    <Card
+      title="Administrators"
+      class="span-3"
+      actions={
+        <button type="button" class="btn btn-primary btn-small" onClick={() => setInviting(true)}>
+          Invite admin
+        </button>
+      }
+    >
+      <ErrorBox error={error} />
+      {!data ? (
+        <Loading />
+      ) : (
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Name</th>
+                <th scope="col">Email</th>
+                <th scope="col">Passkeys</th>
+                <th scope="col">Last seen</th>
+                <th scope="col">Status</th>
+                <th scope="col">
+                  <span class="sr-only">Actions</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.map((a) => (
+                <tr key={a.id}>
+                  <td>
+                    {a.display_name} {a.me && <Badge tone="info">you</Badge>}
+                  </td>
+                  <td>{a.email}</td>
+                  <td>{a.passkeys > 0 ? a.passkeys : <Badge tone="warn">pending enrollment</Badge>}</td>
+                  <td>
+                    <Time at={a.last_seen_at} />
+                  </td>
+                  <td>
+                    {a.disabled_at ? <Badge tone="bad">disabled</Badge> : <Badge tone="ok">active</Badge>}
+                  </td>
+                  <td class="cell-actions">
+                    {!a.me &&
+                      (a.disabled_at ? (
+                        <ActionButton
+                          class="btn-small"
+                          onClick={async () => {
+                            await post(`/admins/${a.id}/enable`);
+                            await reload();
+                          }}
+                          success="Admin enabled."
+                        >
+                          Enable
+                        </ActionButton>
+                      ) : (
+                        <ActionButton
+                          class="btn-small btn-danger"
+                          onClick={async () => {
+                            if (!confirm(`Disable ${a.email}? Their sessions are revoked immediately.`))
+                              return;
+                            await post(`/admins/${a.id}/disable`);
+                            await reload();
+                          }}
+                          success="Admin disabled."
+                        >
+                          Disable
+                        </ActionButton>
+                      ))}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <Modal open={inviting} title="Invite an administrator" onClose={() => setInviting(false)}>
+        <InviteForm
+          onDone={() => {
+            setInviting(false);
+            void reload();
+          }}
+        />
+      </Modal>
+    </Card>
+  );
+}
+
+function PasskeysCard() {
+  const { data, error, reload } = useData(() => get<Passkey[]>('/me/passkeys'), []);
+  const [renaming, setRenaming] = useState<Passkey | null>(null);
+  const [newName, setNewName] = useState('');
+  return (
+    <Card
+      title="My passkeys"
+      class="span-2"
+      actions={
+        <ActionButton
+          class="btn-small btn-primary"
+          onClick={async () => {
+            const optionsJSON = await post<RegOptions>('/me/passkeys/options');
+            const response = await startRegistration({ optionsJSON });
+            const name =
+              prompt('Name this passkey (for example "MacBook Touch ID")', 'New passkey') ?? 'New passkey';
+            await post('/me/passkeys', { response, name: name.trim().slice(0, 64) || 'New passkey' });
+            await reload();
+          }}
+          success="Passkey added."
+        >
+          Add passkey
+        </ActionButton>
+      }
+    >
+      <ErrorBox error={error} />
+      {!data ? (
+        <Loading />
+      ) : data.length ? (
+        <ul class="list">
+          {data.map((k) => (
+            <li key={k.id} class="list-row">
+              <div>
+                <strong>{k.name}</strong>
+                <div class="muted small">
+                  Added <Time at={k.created_at} /> · last used <Time at={k.last_used_at} />
+                  {k.transports?.length ? ` · ${k.transports.join(', ')}` : ''}
+                </div>
+              </div>
+              <div class="cell-actions">
+                <button
+                  type="button"
+                  class="btn btn-small"
+                  onClick={() => {
+                    setRenaming(k);
+                    setNewName(k.name);
+                  }}
+                >
+                  Rename
+                </button>
+                <ActionButton
+                  class="btn-small btn-danger"
+                  disabled={data.length <= 1}
+                  title={data.length <= 1 ? 'You cannot remove your last passkey' : undefined}
+                  onClick={async () => {
+                    if (!confirm(`Remove the passkey "${k.name}"?`)) return;
+                    await del(`/me/passkeys/${encodeURIComponent(k.id)}`);
+                    await reload();
+                  }}
+                  success="Passkey removed."
+                >
+                  Remove
+                </ActionButton>
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <Empty>No passkey.</Empty>
+      )}
+      <Modal open={!!renaming} title="Rename passkey" onClose={() => setRenaming(null)}>
+        <form
+          class="stack"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (!renaming) return;
+            try {
+              await patch(`/me/passkeys/${encodeURIComponent(renaming.id)}`, { name: newName.trim() });
+              setRenaming(null);
+              toast('Passkey renamed.');
+              await reload();
+            } catch (err) {
+              toastError(err);
+            }
+          }}
+        >
+          <Field label="Name">
+            <input
+              required
+              maxLength={64}
+              value={newName}
+              onInput={(e) => setNewName((e.target as HTMLInputElement).value)}
+            />
+          </Field>
+          <div class="form-actions">
+            <button type="button" class="btn" onClick={() => setRenaming(null)}>
+              Cancel
+            </button>
+            <button type="submit" class="btn btn-primary">
+              Save
+            </button>
+          </div>
+        </form>
+      </Modal>
+    </Card>
+  );
+}
+
+function SessionsCard() {
+  const { data, error, reload } = useData(() => get<SessionRow[]>('/me/sessions'), []);
+  return (
+    <Card
+      title="My sessions"
+      actions={
+        <ActionButton
+          class="btn-small"
+          onClick={async () => {
+            await post('/me/sessions/revoke-others');
+            await reload();
+          }}
+          success="Other sessions signed out."
+        >
+          Sign out others
+        </ActionButton>
+      }
+    >
+      <ErrorBox error={error} />
+      {!data ? (
+        <Loading />
+      ) : (
+        <ul class="list">
+          {data.map((s) => (
+            <li key={s.id} class="list-row">
+              <div>
+                <strong>{s.ip ?? 'unknown IP'}</strong> {s.current && <Badge tone="info">this session</Badge>}
+                <div class="muted small truncate" title={s.user_agent ?? ''}>
+                  {s.user_agent ?? 'unknown browser'}
+                </div>
+                <div class="muted small">
+                  Active <Time at={s.last_seen_at} /> · expires <Time at={s.expires_at} />
+                </div>
+              </div>
+              {!s.current && (
+                <ActionButton
+                  class="btn-small"
+                  onClick={async () => {
+                    await del(`/me/sessions/${s.id}`);
+                    await reload();
+                  }}
+                  success="Session revoked."
+                >
+                  Revoke
+                </ActionButton>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
+export function SettingsPage({ me }: { me: { email: string; display_name: string } }) {
+  return (
+    <>
+      <PageHeader title="Settings" subtitle={`Signed in as ${me.display_name} (${me.email}).`} />
+      <div class="grid">
+        <GithubCard />
+        <PasskeysCard />
+        <SessionsCard />
+        <AdminsCard />
+      </div>
+    </>
+  );
+}
