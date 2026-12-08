@@ -16,6 +16,7 @@
     "migrate": "tsx src/cli/migrate.ts",
     "app:new": "tsx src/cli/app-new.ts",
     "app:check": "tsx src/cli/app-check.ts",
+    "migrations:check": "tsx src/cli/check-migrations.ts",
     "keys:rotate": "tsx src/cli/keys-rotate.ts",
     "budget": "tsx src/cli/budget.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",

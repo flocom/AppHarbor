@@ -82,6 +82,9 @@ jobs:
       - name: App configs
         run: npm run app:check -- --no-secrets
 
+      - name: Migrations are safe for zero-downtime updates
+        run: npm run migrations:check
+
       - name: Unit tests
         run: npm test
 
@@ -110,6 +113,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write # keyless cosign signature (Sigstore), verified by scripts/auto-update.sh
     steps:
       - uses: actions/checkout@v5
 
@@ -142,7 +146,8 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
 
-      - uses: docker/build-push-action@v6
+      - id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/arm64,linux/amd64
@@ -152,3 +157,23 @@ jobs:
           annotations: ${{ steps.meta.outputs.annotations }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          provenance: mode=max
+          sbom: true
+
+      # Block the release if the image has a fixable CRITICAL vulnerability.
+      - name: Vulnerability scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          format: table
+
+      - uses: sigstore/cosign-installer@v4
+
+      # Servers refuse any image whose signature does not come from this workflow.
+      - name: Sign image (keyless)
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}

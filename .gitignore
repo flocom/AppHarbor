@@ -5,3 +5,6 @@ coverage
 *.log
 .DS_Store
 .update-state
+
+# Local agent worktrees
+.claude/
