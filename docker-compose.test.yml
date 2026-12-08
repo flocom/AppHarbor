@@ -1,0 +1,55 @@
+# Throwaway Postgres + Redis for `npm run test:integration` (see scripts/test-integration.sh).
+# NOT for production: data lives on tmpfs, credentials are trivial, and ports ARE published,
+# but bound to 127.0.0.1 only.
+#
+#   docker compose -f docker-compose.test.yml up -d --wait
+#   DATABASE_URL=postgres://apphost:apphost@127.0.0.1:55432/apphost_test \
+#   REDIS_URL=redis://127.0.0.1:56379/0 npm run test:integration
+#   docker compose -f docker-compose.test.yml down -v
+
+name: shopify-app-host-test
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: apphost
+      POSTGRES_PASSWORD: apphost
+      POSTGRES_DB: apphost_test
+    # Durability is irrelevant for tests: trade it for speed.
+    command:
+      [
+        'postgres',
+        '-c',
+        'fsync=off',
+        '-c',
+        'synchronous_commit=off',
+        '-c',
+        'full_page_writes=off',
+        '-c',
+        'max_connections=100',
+      ]
+    ports:
+      - '127.0.0.1:55432:5432'
+    tmpfs:
+      - /var/lib/postgresql/data:size=512m
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-h', '127.0.0.1', '-U', 'apphost', '-d', 'apphost_test']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    command: ['redis-server', '--save', '', '--appendonly', 'no']
+    ports:
+      - '127.0.0.1:56379:6379'
+    tmpfs:
+      - /data:size=64m
+    healthcheck:
+      test: ['CMD-SHELL', 'redis-cli ping | grep -q PONG']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 2s

@@ -1,0 +1,40 @@
+{
+  "slug": "__SLUG__",
+  "name": "__NAME__",
+  "client_id": "__CLIENT_ID__",
+  "client_secret_env": "__SECRET_ENV__",
+  "app_handle": "__APP_HANDLE__",
+  "api_version": "2026-10",
+  "scopes": [],
+  "default_plan": "free",
+  "plans": {
+    "free": {
+      "label": "Free",
+      "shopify_plan_names": ["Free"],
+      "shopify_plan_handles": ["free"],
+      "limits": { "events": 1000 }
+    },
+    "starter": {
+      "label": "Starter",
+      "shopify_plan_names": ["Starter"],
+      "shopify_plan_handles": ["starter"],
+      "limits": { "events": 20000 }
+    },
+    "pro": {
+      "label": "Pro",
+      "shopify_plan_names": ["Pro"],
+      "shopify_plan_handles": ["pro"],
+      "limits": { "events": null }
+    }
+  },
+  "metrics": {
+    "events": { "label": "Events", "reset": "monthly", "max_increment": 1000 }
+  },
+  "on_exceed": {
+    "actions": ["metafield", "banner"],
+    "metafield": { "namespace": "$app", "key": "quota" },
+    "banner_message": "You have reached this month's usage limit for your plan. Upgrade to keep your app active."
+  },
+  "proxy": { "rate_limit_per_minute": 120, "max_events_per_batch": 100 },
+  "api": { "rate_limit_per_minute": 300 }
+}

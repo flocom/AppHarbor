@@ -1,0 +1,26 @@
+# Keep the build context small and free of secrets.
+.git
+.github
+.vscode
+.idea
+node_modules
+dist
+coverage
+*.log
+.DS_Store
+
+# Secrets / local config: never bake into an image.
+.env
+.env.*
+
+# Runtime data and things that are mounted, not built in.
+apps
+test
+scripts
+docker-compose*.yml
+*.md
+
+# Only the node entrypoint is needed from docker/ (the postgres/redis entrypoints are
+# bind-mounted into their own containers by docker-compose.yml).
+docker/*
+!docker/entrypoint-node.sh

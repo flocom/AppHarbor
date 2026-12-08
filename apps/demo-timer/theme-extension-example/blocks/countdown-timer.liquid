@@ -1,0 +1,66 @@
+{% comment %}
+  Demo Timer: theme app extension block (example).
+  The app host writes a SHOP metafield in the app-reserved namespace "$app", key "quota", type json:
+    {"blocked": true, "reason": "views", "until": "2027-01-01T00:00:00Z"}
+  "$app" resolves to this app's own namespace only inside the extension.
+{% endcomment %}
+{%- assign quota = shop.metafields["$app"].quota.value -%}
+{%- if quota.blocked != true -%}
+  <div
+    class="demo-timer"
+    data-demo-timer
+    data-ends-at="{{ block.settings.ends_at | escape }}"
+    data-usage-url="{{ routes.root_url | append: '/apps/demo-timer/usage' | replace: '//', '/' }}"
+    {{ block.shopify_attributes }}
+  >
+    <p class="demo-timer__title">{{ block.settings.title | escape }}</p>
+    <p class="demo-timer__clock" data-demo-timer-clock>--:--:--</p>
+  </div>
+
+  <script>
+    (() => {
+      const root = document.currentScript.previousElementSibling;
+      if (!root || root.dataset.demoTimerInit) return;
+      root.dataset.demoTimerInit = '1';
+
+      // Countdown
+      const clock = root.querySelector('[data-demo-timer-clock]');
+      const end = Date.parse(root.dataset.endsAt);
+      const tick = () => {
+        const s = Math.max(0, Math.floor(((end || Date.now()) - Date.now()) / 1000));
+        const p = (n) => String(n).padStart(2, '0');
+        clock.textContent = `${p(Math.floor(s / 3600))}:${p(Math.floor((s % 3600) / 60))}:${p(s % 60)}`;
+      };
+      tick();
+      setInterval(tick, 1000);
+
+      // Usage: batch view events client-side, flush every ~10s and on pagehide.
+      // Shopify forwards /apps/demo-timer/usage (shop domain) to {PUBLIC_URL}/demo-timer/proxy/usage with a signature.
+      const url = root.dataset.usageUrl;
+      let pending = 1; // this render counts as one view
+      const flush = () => {
+        if (!pending) return;
+        const body = JSON.stringify({ events: [{ metric: 'views', count: pending }] });
+        pending = 0;
+        const blob = new Blob([body], { type: 'application/json' });
+        if (!(navigator.sendBeacon && navigator.sendBeacon(url, blob))) {
+          fetch(url, { method: 'POST', body, headers: { 'Content-Type': 'application/json' }, keepalive: true }).catch(() => {});
+        }
+      };
+      setInterval(flush, 10000);
+      addEventListener('pagehide', flush);
+      document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && flush());
+    })();
+  </script>
+{%- endif -%}
+
+{% schema %}
+{
+  "name": "Countdown timer",
+  "target": "section",
+  "settings": [
+    { "type": "text", "id": "title", "label": "Title", "default": "Sale ends in" },
+    { "type": "text", "id": "ends_at", "label": "End date (ISO 8601)", "default": "2027-01-01T00:00:00Z" }
+  ]
+}
+{% endschema %}

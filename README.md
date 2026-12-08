@@ -1,0 +1,530 @@
+# Shopify App Host
+
+**One Docker stack that serves the backend of N public Shopify apps (App Store). Each app is one
+config file. Adding an app requires no code change.**
+
+[![Download latest release](https://img.shields.io/github/v/release/flocom/appharbor?label=download&style=for-the-badge)](https://github.com/flocom/appharbor/releases/latest)
+
+- Token exchange with **expiring offline tokens** + refresh-token rotation, encrypted at rest (AES-256-GCM, key ring)
+- Webhooks (HMAC, dedup on `X-Shopify-Event-Id`, 200-fast + background processing + retries), the 3 GDPR compliance topics
+- App proxy (signature verified) with batched usage ingestion into Redis, per-shop rate limits
+- **Shopify App Pricing** — zero billing code: the active subscription is read and cached, plans map to limits
+- Quota worker: Redis → Postgres consolidation, hourly enforcement through an **app-owned `$app` shop metafield** read by your theme extension / Function, monthly reset, GDPR purges with audit log
+- Runs on Oracle Cloud ARM64 behind Cloudflare Tunnel, capped by a **systemd slice expressed as a percentage of the machine**
+
+---
+
+## Contents
+
+1. [Quick start](#quick-start)
+2. [Architecture](#architecture)
+3. [Adding an app, step by step](#adding-an-app-step-by-step)
+4. [App config reference](#app-config-reference)
+5. [HTTP routes](#http-routes)
+6. [Billing, quotas and the blocking metafield](#billing-quotas-and-the-blocking-metafield)
+7. [Deploying on Oracle Cloud + Cloudflare Tunnel](#deploying-on-oracle-cloud--cloudflare-tunnel)
+8. [Resource caps](#resource-caps)
+9. [Backups and restore](#backups-and-restore)
+10. [Key rotation](#key-rotation)
+11. [Security model](#security-model)
+12. [Development and tests](#development-and-tests)
+13. [Troubleshooting](#troubleshooting)
+14. [Assumptions and Shopify doc uncertainties](#assumptions-and-shopify-doc-uncertainties)
+
+---
+
+## Quick start
+
+```bash
+git clone https://github.com/flocom/appharbor.git shopify-app-host && cd shopify-app-host
+```
+
+(or download the archive from the [latest release](https://github.com/flocom/appharbor/releases/latest))
+
+```bash
+cp .env.example .env && chmod 600 .env    # fill in passwords, TOKEN_ENCRYPTION_KEYS, tunnel token, app secrets
+```
+
+```bash
+sudo scripts/install-slice.sh             # systemd slice: MemoryHigh 35%, MemoryMax 40%, CPUQuota 50%
+```
+
+```bash
+docker compose up -d
+```
+
+```bash
+docker compose ps && docker compose logs -f app-host
+```
+
+---
+
+## Architecture
+
+```
+                 Shopify admin (App Bridge iframe)    Storefront (theme extension)       Shopify platform
+                          │  session token                 │ /apps/<subpath>/usage        │ webhooks
+                          ▼                                ▼ (app proxy, signed)          ▼ (HMAC)
+   Internet ──► Cloudflare edge ──► cloudflared (tunnel, no open port)
+                                            │
+                                            ▼
+              ┌──────────────────── app-host (Hono, Node 22, N cluster workers) ─────────────────────┐
+              │ /:slug/            static front + CSP frame-ancestors                                 │
+              │ /:slug/auth/session  session token → token exchange (expiring offline) → encrypted    │
+              │ /:slug/api/*       plan / usage / limits for the admin front                          │
+              │ /:slug/webhooks    HMAC → webhook_events (dedup) → 200 → background processing        │
+              │ /:slug/proxy/*     proxy signature → rate limit → Redis INCRBY                        │
+              │ /healthz /readyz                                                                      │
+              └───────────────┬───────────────────────────────┬──────────────────────────────────────┘
+                              │                               │
+                     PostgreSQL 16 (durable)          Redis 7 (AOF, noeviction)
+                     shops, subscriptions,            usage counters, rate limits,
+                     usage_daily/monthly, webhook     locks, quota flags
+                     events, gdpr_requests, audit
+                              ▲                               ▲
+              ┌───────────────┴──── worker (same image, croner) ┴──────────────────────────┐
+              │ */15  consolidate Redis → usage_daily / usage_monthly                       │
+              │ hourly  quota: usage vs plan → write / remove `$app` shop metafield         │
+              │ 1st 00:01 UTC  monthly reset + re-evaluate (unblock)                        │
+              │ */5   GDPR execution safety net + webhook retries      daily: retention     │
+              └─────────────────────────────────────────────────────────────────────────────┘
+```
+
+**Multi-tenancy.** `apps/` holds one `<slug>.json|.yaml` per app, validated by a zod schema
+(`src/config/app-schema.ts`). The registry loads them at startup and **hot-reloads on change**
+(chokidar). An invalid file is ignored with a clear log line (`app config rejected (ignored)`)
+and never affects the other apps. Every log line is JSON (pino) with `slug` and `shop`.
+
+**Code map.**
+
+| Path                                         | Role                                                                                      |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `src/config/`                                | env schema, app config schema, hot-reloading registry                                     |
+| `src/lib/`                                   | HMAC / proxy / session-token verification, AES-GCM key ring, budget, quota maths, periods |
+| `src/shopify/`                               | token exchange / refresh, Admin GraphQL client, verified queries                          |
+| `src/services/`                              | shops & tokens, subscriptions, usage, quota, webhooks, GDPR, audit                        |
+| `src/http/`                                  | Hono app, middleware, routes                                                              |
+| `src/jobs/`, `src/worker.ts`                 | cron jobs                                                                                 |
+| `src/cli/`                                   | `migrate`, `app-new`, `app-check`, `keys-rotate`, `budget`                                |
+| `migrations/`                                | versioned SQL                                                                             |
+| `docker/`, `docker-compose*.yml`, `scripts/` | deployment                                                                                |
+
+**Why Kysely (not Drizzle).** Migrations are plain, versioned `.sql` files
+(`migrations/NNNN_name.sql`) applied by a ~60-line runner (`src/db/migrate.ts`) under a Postgres
+advisory lock, with checksums (an applied migration can't be edited silently). Kysely is then only
+a type-safe query builder over those tables: no schema DSL to keep in sync, no code generation, no
+runtime magic, and the SQL you review is the SQL that runs — which suits a small, long-lived
+infrastructure service.
+
+**Data.** Tables: `apps` (mirror of configs), `shops` (per app: domain, encrypted offline + refresh
+token, scopes, installed/uninstalled, plan, quota state), `subscriptions`, `usage_daily`,
+`usage_monthly`, `webhook_events` (dedup), `gdpr_requests`, `audit_log`.
+On `app/uninstalled` the tokens are deleted immediately; everything else is purged on `shop/redact`.
+
+---
+
+## Adding an app, step by step
+
+### 1. Generate the files
+
+```bash
+PUBLIC_URL=https://apps.example.com npm run app:new my-app -- --name "My App" --client-id <client id> --handle my-app
+```
+
+This creates `apps/my-app.json`, `apps/my-app/web/` (App Bridge + Polaris web components front
+showing plan, usage and a "Change plan" button) and `apps/my-app/shopify.app.toml.example`, then
+prints the URLs to paste in the dashboard.
+
+### 2. Configure the app in the Partner / Dev Dashboard
+
+| Setting                                                                           | Value                                                                        |
+| --------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| App URL                                                                           | `https://apps.example.com/my-app/`                                           |
+| Embedded                                                                          | yes                                                                          |
+| Webhooks API version                                                              | `2026-10`                                                                    |
+| Webhook subscriptions (`app/uninstalled`, `app_subscriptions/update`)             | `https://apps.example.com/my-app/webhooks`                                   |
+| Compliance webhooks (`customers/data_request`, `customers/redact`, `shop/redact`) | `https://apps.example.com/my-app/webhooks`                                   |
+| App proxy                                                                         | URL `https://apps.example.com/my-app/proxy`, prefix `apps`, subpath `my-app` |
+| Access scopes                                                                     | as in the config (`scopes`)                                                  |
+
+The easiest way is to copy `apps/my-app/shopify.app.toml.example` into your Shopify CLI project as
+`shopify.app.toml` and run `shopify app deploy` — it declares all of the above.
+
+### 3. Pricing (Shopify App Pricing)
+
+In the **Partner Dashboard** → App distribution → your app → Manage listing → Pricing content →
+Settings → **Pricing method: Shopify App Pricing**. Create the plans. For each plan, put its
+**name** in `plans.<key>.shopify_plan_names` (and its handle, if you know it, in
+`shopify_plan_handles`). `app_handle` must equal your app's handle (used in
+`https://admin.shopify.com/store/{store}/charges/{app_handle}/pricing_plans`; the server logs a
+warning if Shopify reports a different handle).
+
+### 4. Secret and limits
+
+```bash
+echo 'MY_APP_CLIENT_SECRET=<client secret>' >> .env
+```
+
+Edit `apps/my-app.json`: plans → limits, metrics, `on_exceed`.
+
+```bash
+npm run app:check
+```
+
+### 5. Apply
+
+Config files are hot-reloaded, but env vars are read at startup, so pick up the new secret:
+
+```bash
+docker compose up -d app-host worker
+```
+
+Install the app on a dev store: opening it calls `POST /my-app/auth/session` (token exchange) and
+shows the plan/usage screen.
+
+### 6. Storefront
+
+Add a theme app extension (see `apps/demo-timer/theme-extension-example/`) that reads
+`shop.metafields["$app"].quota.value` and posts usage batches to `/apps/my-app/usage`.
+
+---
+
+## App config reference
+
+`apps/demo-timer.json` is a complete working example. Fields:
+
+| Field                      | Description                                                                                                                              |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `slug`                     | URL prefix, must equal the file name (`[a-z0-9-]`, ≤ 40)                                                                                 |
+| `name`, `client_id`        | display name, Shopify client ID (public)                                                                                                 |
+| `client_secret_env`        | **name** of the env var holding the client secret (a `client_secret` key in the file is rejected)                                        |
+| `app_handle`               | app handle for the pricing page URL                                                                                                      |
+| `api_version`              | Admin API version, e.g. `2026-10` (latest stable at the time of writing)                                                                 |
+| `scopes`                   | required scopes; a new token exchange runs if granted scopes don't cover them                                                            |
+| `default_plan`             | plan used when there is no active subscription                                                                                           |
+| `plans.<key>`              | `label`, `shopify_plan_names[]`, `shopify_plan_handles[]`, `limits`                                                                      |
+| `plans.<key>.limits`       | keys matching a metric = quota (`null` unlimited, `0` not included); other keys = static limits shown in the front (e.g. `products: 25`) |
+| `metrics.<name>`           | `label`, `reset` (`daily` \| `monthly` \| `never`, UTC), `max_increment` per event                                                       |
+| `on_exceed.actions`        | any of `metafield` (write `$app` shop metafield), `banner` (admin banner), `log`                                                         |
+| `on_exceed.metafield`      | `{ "namespace": "$app", "key": "quota" }` (must stay in the `$app` space)                                                                |
+| `on_exceed.banner_message` | admin banner text                                                                                                                        |
+| `proxy`                    | `rate_limit_per_minute` (per shop), `max_events_per_batch`                                                                               |
+| `api`                      | `rate_limit_per_minute` (per shop) for the admin API                                                                                     |
+| `web_dir`                  | front directory relative to `apps/` (default `<slug>/web`)                                                                               |
+
+YAML is accepted too (`apps/<slug>.yaml`).
+
+---
+
+## HTTP routes
+
+| Route                          | Auth            | Purpose                                                                                                                                                                                                          |
+| ------------------------------ | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /:slug/`                  | —               | front (`{{CLIENT_ID}}`, `{{APP_NAME}}`, `{{SLUG}}`, `{{BASE_PATH}}` substituted) + `Content-Security-Policy: frame-ancestors https://{shop} https://admin.shopify.com` (shop only if the launch `hmac` is valid) |
+| `GET /:slug/<file>`            | —               | static assets of the front (path-traversal safe)                                                                                                                                                                 |
+| `POST /:slug/auth/session`     | session token   | token exchange if needed (idempotent), store encrypted, refresh plan                                                                                                                                             |
+| `GET /:slug/api/status`        | session token   | plan, subscription, usage, limits, quota, banner, pricing URL                                                                                                                                                    |
+| `GET /:slug/api/usage/history` | session token   | daily usage of the current month                                                                                                                                                                                 |
+| `POST /:slug/webhooks`         | HMAC            | `app/uninstalled`, `app_subscriptions/update`, GDPR topics                                                                                                                                                       |
+| `POST /:slug/proxy/usage`      | proxy signature | `{"events":[{"metric":"views","count":3}]}` → `{ok, totals, blocked}`                                                                                                                                            |
+| `GET /:slug/proxy/quota`       | proxy signature | `{blocked, reason}`                                                                                                                                                                                              |
+| `GET /healthz`, `GET /readyz`  | —               | liveness / Postgres + Redis readiness                                                                                                                                                                            |
+
+Invalid session tokens get `401` + `X-Shopify-Retry-Invalid-Session-Request: 1` so App Bridge
+retries with a fresh token.
+
+---
+
+## Billing, quotas and the blocking metafield
+
+- **No billing code.** Plans live in the Partner Dashboard. The host reads
+  `currentAppInstallation.activeSubscriptions` with the offline token (Admin GraphQL) and caches it
+  in `subscriptions` / `shops.plan_key`. Refresh happens on admin load (throttled to once a
+  minute per shop), on `app_subscriptions/update` (uses `plan_handle` from the payload), and in the
+  hourly cron when the cache is older than 6 hours.
+- **Counting.** Storefront events arrive through the app proxy, are validated against the declared
+  metrics and added with one `INCRBY` per metric into
+  `uc:{slug}:{shop}:{metric}:{period}` and a daily counter. Redis runs with AOF and `noeviction`.
+- **Consolidation** (every 15 min): daily counters → `usage_daily` (absolute values, `GREATEST`,
+  idempotent) → `usage_monthly` = sum of the month. Readers take `max(Redis, Postgres)`, so losing
+  Redis can never reset a merchant's quota.
+- **Enforcement** (hourly, and right after plan changes): `used >= limit` on any metric → blocked.
+  With the `metafield` action, the host writes on the **Shop** (owner = shop GID):
+
+  ```json
+  namespace "$app", key "quota", type json
+  { "blocked": true, "reason": "views", "until": "2027-01-01T00:00:00.000Z", "plan": "free" }
+  ```
+
+  It is written only on state changes and **deleted** as soon as the plan or the month changes.
+  Theme extension: `shop.metafields["$app"].quota.value`. A Function can read it with
+  `shop { metafield(namespace: "$app", key: "quota") { jsonValue } }` in its input query.
+  The proxy response also returns `blocked` so storefront scripts can stop sending events.
+
+- **Monthly reset** (1st, 00:01 UTC): final consolidation of the closed month, deletion of its Redis
+  counters, re-evaluation of every shop (unblock).
+
+---
+
+## Deploying on Oracle Cloud + Cloudflare Tunnel
+
+1. **VM**: Ampere A1 (ARM64), Ubuntu 22.04/24.04, Docker Engine + compose plugin
+   (`docker info --format '{{.CgroupDriver}}'` should print `systemd` on cgroup v2). All images are
+   multi-arch (`node:22-bookworm-slim`, `postgres:16-alpine`, `redis:7-alpine`, `cloudflare/cloudflared`).
+   Recommended: `sudo sysctl -w vm.overcommit_memory=1` (persist it in `/etc/sysctl.d/`) for Redis.
+2. **No open port.** Keep the Oracle security list / iptables closed for HTTP(S); the compose file
+   publishes no port.
+3. **Cloudflare Tunnel**: Zero Trust → Networks → Tunnels → Create tunnel (cloudflared) → copy the
+   token into `CLOUDFLARE_TUNNEL_TOKEN`. Add a public hostname `apps.example.com` → service
+   `http://app-host:3000`. Set `PUBLIC_URL=https://apps.example.com`.
+4. `sudo scripts/install-slice.sh`, then `docker compose up -d`. The app-host applies SQL migrations
+   at boot (advisory lock); the worker waits for it to be healthy.
+5. Check: `curl https://apps.example.com/readyz`.
+
+Updating: `git pull && docker compose build && docker compose up -d`.
+
+---
+
+## Resource caps
+
+`sudo scripts/install-slice.sh` creates the systemd slice `shopify-apps.slice` that caps the whole
+stack as a percentage of the machine: **MemoryHigh 35%** and **MemoryMax 40%** of RAM, and
+**CPUQuota = cores × 50%** (e.g. `200%` on 4 cores), with **CPUWeight 50** (other services default
+to 100, so they win under contention). It also makes sure Docker uses the systemd cgroup driver
+(merging `/etc/docker/daemon.json`, with a backup, asking before restarting Docker unless `--yes`).
+Every container is started with `cgroup_parent: shopify-apps.slice`, so the limit covers the stack
+as a whole; no container has a fixed limit of its own (only small `reservations`).
+
+Override the percentages on the sudo line (plain `sudo` drops your environment):
+
+```bash
+sudo APPHOST_MEMORY_HIGH_PERCENT=30 APPHOST_MEMORY_PERCENT=35 APPHOST_CPU_PERCENT=40 scripts/install-slice.sh --sync-env
+```
+
+`APPHOST_MEMORY_PERCENT` and `APPHOST_CPU_PERCENT` in `.env` must match the slice (the script
+warns; `--sync-env` writes them). On every `docker compose up`, the one-shot **`budget`** container
+reads host RAM/CPUs and those percentages and writes `budget.env` to the `budget` volume:
+
+| Value                                                 | Rule (bounded)                                     |
+| ----------------------------------------------------- | -------------------------------------------------- |
+| `BUDGET_MEM`                                          | host RAM × `APPHOST_MEMORY_PERCENT`                |
+| `BUDGET_CPU`                                          | cores × `APPHOST_CPU_PERCENT`                      |
+| Postgres `shared_buffers`                             | ~25% of budget (32 MB – 8 GB)                      |
+| Postgres `effective_cache_size`                       | ~50% of budget                                     |
+| `max_connections`, `work_mem`, `maintenance_work_mem` | proportional, with min/max                         |
+| Redis `maxmemory`                                     | ~10% of budget, policy `noeviction`                |
+| Node `--max-old-space-size`                           | app-host 30% of budget ÷ workers, worker 10%       |
+| app-host cluster workers                              | `floor(BUDGET_CPU)` (1–8)                          |
+| PG pool per process                                   | keeps total connections < 60% of `max_connections` |
+
+Each service logs the values it uses at startup (`docker compose logs budget postgres redis app-host`).
+After changing the percentages: `docker compose up -d --force-recreate`.
+Under memory pressure the kernel kills the **worker first, then app-host**; Postgres and Redis are
+protected (`oom_score_adj` -500). The static sizing (~75% of the budget) leaves headroom under
+MemoryHigh (35%) for page cache and the OS.
+
+**Checking consumption**
+
+```bash
+scripts/check-resources.sh
+```
+
+```bash
+systemctl status shopify-apps.slice
+```
+
+```bash
+systemctl show shopify-apps.slice -p MemoryMax -p MemoryHigh -p CPUQuotaPerSecUSec
+```
+
+```bash
+systemd-cgtop -b -n 1 "$(systemctl show -p ControlGroup --value shopify-apps.slice)"
+```
+
+Note: systemd treats `-` in a slice name as nesting, so the slice lives at
+`/shopify.slice/shopify-apps.slice`; the limits apply as expected.
+
+---
+
+## Backups and restore
+
+Backups are run by the host's backup system; this repo creates no backup service. Include:
+
+| What                   | Path                                                                                                                            |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| Postgres data          | volume `shopify-app-host_pgdata` → `/var/lib/docker/volumes/shopify-app-host_pgdata/_data`                                      |
+| Redis AOF + RDB        | volume `shopify-app-host_redisdata` → `/var/lib/docker/volumes/shopify-app-host_redisdata/_data` (`appendonlydir/`, `dump.rdb`) |
+| Secrets                | `.env` (**includes `TOKEN_ENCRYPTION_KEYS`: without it stored tokens are unreadable**)                                          |
+| App configs and fronts | `apps/`                                                                                                                         |
+
+The `budget` volume is regenerated and needs no backup.
+
+**Consistency.** Copying a live Postgres data directory is only consistent with an atomic
+filesystem snapshot (LVM/ZFS/btrfs/block-volume snapshot) or with the stack stopped. The safest
+option is a nightly logical dump that the file backup picks up:
+
+```bash
+docker compose exec -T postgres pg_dump -U apphost -Fc apphost > backups/apphost-$(date +%F).dump
+```
+
+Redis `dump.rdb` is written atomically, so a file copy is always consistent. Usage counters are
+also consolidated into Postgres every 15 minutes, so at worst ~15 minutes of counts depend on Redis.
+
+**Restore Postgres from a dump**
+
+```bash
+docker compose stop app-host worker cloudflared
+```
+
+```bash
+docker compose exec -T postgres pg_restore -U apphost -d apphost --clean --if-exists < backups/apphost-YYYY-MM-DD.dump
+```
+
+```bash
+docker compose up -d
+```
+
+**Full restore from volume backups**: `docker compose down` (without `-v`), restore the files into
+the volume paths above keeping ownership (Postgres files belong to uid 70 in the alpine image,
+Redis to uid 999), restore `.env` and `apps/`, then `docker compose up -d`.
+
+---
+
+## Key rotation
+
+**Token encryption key** (`TOKEN_ENCRYPTION_KEYS`, ring `id:base64key,...`; the first key encrypts,
+all keys decrypt, the ciphertext records its key id):
+
+1. Generate a key and prepend it: `TOKEN_ENCRYPTION_KEYS=k2:<new>,k1:<old>`. Generate with:
+
+   ```bash
+   echo "k2:$(openssl rand -base64 32)"
+   ```
+
+2. Restart: `docker compose up -d app-host worker`. New tokens use `k2`; old ones still decrypt.
+3. Re-encrypt everything with the active key:
+
+   ```bash
+   docker compose exec app-host node dist/cli/keys-rotate.js
+   ```
+
+4. When it reports `failed: 0`, remove `k1` from the ring and restart again. (Tokens also
+   rotate naturally: expiring offline tokens are refreshed about every hour.)
+
+**Shopify client secret**: rotate it in the dashboard, update `<APP>_CLIENT_SECRET` in `.env`,
+`docker compose up -d app-host worker`. Session tokens, webhooks and proxy signatures signed with
+the old secret stop validating immediately; existing offline tokens remain valid.
+
+**Postgres / Redis passwords**: change them in the database (`ALTER USER apphost PASSWORD ...` /
+Redis config) and `.env`, then `docker compose up -d --force-recreate`.
+
+---
+
+## Security model
+
+- **Every inbound request is authenticated by Shopify's signature for its channel**: session token
+  (HS256 with the app's client secret; `exp`, `nbf`, `aud`, `iss`/`dest` checked), webhook HMAC over the
+  raw body, app proxy `signature` (+ 15 min replay window). All comparisons are constant-time.
+- **No route trusts an unsigned `shop`**: the shop comes from the token's `dest`, the proxy's signed
+  query, or the HMAC-protected webhook (header cross-checked with the signed body). The CSP only
+  names the shop when the launch `hmac` is valid.
+- Tokens encrypted at rest with AES-256-GCM, AAD-bound to `app:shop:kind`; tokens never logged
+  (pino redaction).
+- Rate limits: global per IP (`GLOBAL_RATE_LIMIT_PER_MINUTE`), per shop for proxy and admin API.
+  Body size limit (`MAX_BODY_BYTES`). Per-batch and per-event caps on usage ingestion.
+- Security headers on every response (`nosniff`, HSTS, Referrer-Policy, restrictive CSP on
+  non-HTML). **CORS is closed** (no `Access-Control-*` header anywhere; the front is same-origin).
+- Containers: no published ports, internal-only backend network, app containers read-only root
+  FS, all capabilities dropped, `no-new-privileges`, non-root user.
+- GDPR: the host stores **no customer-level personal data** (only shop-level aggregates), so
+  `customers/data_request` / `customers/redact` are recorded and answered "no data held";
+  `shop/redact` purges the shop's rows and Redis keys. Payloads are minimised to identifiers once
+  processed. Each step is in `audit_log`. The worker re-runs anything pending every 5 minutes and
+  logs an error if a request passes its 30-day deadline.
+
+---
+
+## Development and tests
+
+```bash
+npm ci
+```
+
+```bash
+npm run lint && npm run typecheck && npm test
+```
+
+Integration tests (Postgres + Redis in `docker-compose.test.yml`, Shopify simulated by an in-process
+mock of the token endpoint and Admin GraphQL):
+
+```bash
+scripts/test-integration.sh
+```
+
+They cover: simulated install (token exchange, encrypted storage, idempotency, token refresh with
+rotation) → `app/uninstalled` (tokens deleted, dedup) → GDPR webhooks → `shop/redact` purge; and
+proxy views → consolidation → limit exceeded → blocking metafield written → plan upgrade removes it
+→ downgrade re-blocks → monthly reset unblocks; plus signature/HMAC rejections and rate limiting.
+
+Local run: `docker compose -f docker-compose.test.yml up -d`, set `DATABASE_URL`/`REDIS_URL` in
+`.env`, then `npm run dev` and `npm run dev:worker`.
+
+| Script                   |                                                |
+| ------------------------ | ---------------------------------------------- |
+| `npm run app:new <slug>` | scaffold an app                                |
+| `npm run app:check`      | validate all configs (`-- --no-secrets` in CI) |
+| `npm run migrate`        | apply migrations                               |
+| `npm run keys:rotate`    | re-encrypt tokens with the active key          |
+| `npm run budget`         | print the computed resource budget             |
+
+---
+
+## Troubleshooting
+
+| Symptom                         | Check                                                                                                                                                                |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| App returns 404                 | `docker compose logs app-host \| grep "config rejected"` — run `npm run app:check`; is `<APP>_CLIENT_SECRET` set and did you recreate the containers?                |
+| Admin loops on 401              | `client_id` / secret mismatch, or server clock skew (session tokens live ~1 min)                                                                                     |
+| `token_exchange_failed` (502)   | client secret wrong/rotated, or app not installed on the store                                                                                                       |
+| Webhooks 401                    | wrong secret for that slug; webhook URL must be `/<slug>/webhooks` of the right app                                                                                  |
+| Proxy 401 `invalid_signature`   | proxy URL must be `PUBLIC_URL/<slug>/proxy`; check the app's secret                                                                                                  |
+| Proxy 401 `stale_request`       | host clock: `timedatectl` (NTP must be on)                                                                                                                           |
+| Plan stays on default           | plan names in the dashboard must match `shopify_plan_names`; look for "does not match any configured plan" in logs                                                   |
+| Metafield not written           | `on_exceed.actions` contains `metafield`? worker logs `quota enforcement failed`; `ReauthRequiredError` means the refresh token expired (merchant must open the app) |
+| `webhook_events` stuck `failed` | `SELECT topic, last_error, attempts FROM webhook_events WHERE status='failed'`                                                                                       |
+| GDPR overdue                    | worker log `GDPR requests past their legal deadline`; `SELECT * FROM gdpr_requests WHERE status<>'done'`                                                             |
+| Containers OOM-killed           | `scripts/check-resources.sh` (`memory.events`); raise `APPHOST_MEMORY_PERCENT` in slice **and** `.env`                                                               |
+| Docker ignores the slice        | `docker info --format '{{.CgroupDriver}}'` must be `systemd`                                                                                                         |
+| Redis refuses writes (OOM)      | `noeviction` reached `maxmemory`: raise the memory percent; counters are never evicted by design                                                                     |
+
+---
+
+## Assumptions and Shopify doc uncertainties
+
+Verified on shopify.dev / the Admin GraphQL schema (2026-10) before writing code:
+token exchange parameters and **expiring offline tokens** (`expiring=1`, mandatory for public apps
+created on/after 2026-04-01) with `refresh_token` rotation; ID token claims; webhook headers
+(`X-Shopify-Event-Id`, `X-Shopify-Webhook-Id`); app proxy signature algorithm (unit-tested against
+the doc's own example); `currentAppInstallation { activeSubscriptions { id name status test trialDays currentPeriodEnd createdAt } app { handle } }`;
+`metafieldsSet` / `metafieldsDelete`; `AppSubscriptionStatus` values; the
+`app_subscriptions/update` payload (`plan_handle`); the pricing page URL pattern; frame-ancestors.
+
+Assumptions / open points:
+
+1. **Plan mapping.** The GraphQL `AppSubscription` exposes the plan **name** but no handle; the
+   webhook exposes `plan_handle`. Configs therefore map plans by name and/or handle. The docs also
+   mention a Partner API "Active Subscription API" for App Pricing; this host uses the Admin API
+   (works with the offline token, no Partner API credentials needed).
+2. **`$app` metafield on the Shop read by a theme extension.** Docs show
+   `product.metafields["$app:settings"]...` in theme app extensions; reading
+   `shop.metafields["$app"].quota` follows the same rule but was not tested on a live store. If your
+   setup prefers app-data metafields (owner = `AppInstallation`), only `src/services/quota.ts` changes.
+3. **Embedded launch HMAC** (used only to add the shop to `frame-ancestors`) follows the OAuth query
+   HMAC scheme. If it can't be verified, the CSP still allows `https://admin.shopify.com`.
+4. **Months are calendar months in UTC**, not the merchant's billing cycle.
+5. **`write_app_proxy`** is requested in the generated TOML (the docs require it for app proxies);
+   keep config `scopes` limited to what the backend itself needs.
+6. GDPR: assumes the apps hosted here keep no customer-level data in this backend. If one does,
+   extend `executeGdprRequest` in `src/services/gdpr.ts`.
+7. Polaris web components: the front loads `polaris-2.js` (Polaris 2.0, stable since 2026-10);
+   switch to `polaris.js` for 1.x.

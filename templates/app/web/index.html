@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- Tokens replaced by the app host when serving GET /{slug}/ -->
+    <meta name="shopify-api-key" content="{{CLIENT_ID}}" />
+    <meta name="app-base-path" content="{{BASE_PATH}}" />
+    <title>{{APP_NAME}}</title>
+    <!-- App Bridge must be the first script and must load synchronously (no async/defer). -->
+    <script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>
+    <!-- Polaris web components, stable channel of major version 2 (polaris.js stays on 1.x forever). -->
+    <script src="https://cdn.shopify.com/shopifycloud/polaris-2.js"></script>
+    <link rel="stylesheet" href="{{BASE_PATH}}/style.css" />
+    <script type="module" src="{{BASE_PATH}}/app.js"></script>
+  </head>
+  <body>
+    <s-page heading="{{APP_NAME}}">
+      <s-badge slot="accessory" id="plan-badge" hidden></s-badge>
+      <s-button slot="primary-action" variant="primary" id="change-plan" disabled>Change plan</s-button>
+      <s-button slot="secondary-actions" id="refresh">Refresh</s-button>
+
+      <div id="loading">
+        <s-stack direction="inline" gap="base" alignItems="center">
+          <s-spinner accessibilityLabel="Loading" size="large"></s-spinner>
+          <s-text color="subdued">Loading your plan and usage…</s-text>
+        </s-stack>
+      </div>
+
+      <s-banner id="error-banner" tone="critical" heading="Something went wrong" hidden>
+        <s-paragraph id="error-text">The app could not load your data.</s-paragraph>
+        <s-button id="retry">Try again</s-button>
+      </s-banner>
+
+      <s-banner id="quota-banner" tone="critical" heading="Plan limit reached" hidden>
+        <s-paragraph id="quota-text"></s-paragraph>
+        <s-button id="quota-upgrade" variant="primary">Change plan</s-button>
+      </s-banner>
+
+      <div id="content" hidden>
+        <s-section heading="Current plan">
+          <s-stack gap="small">
+            <s-stack direction="inline" gap="small" alignItems="center">
+              <s-text type="strong" id="plan-label"></s-text>
+              <s-badge id="plan-status" hidden></s-badge>
+              <s-badge id="plan-test" tone="info" hidden>Test charge</s-badge>
+            </s-stack>
+            <s-text color="subdued" id="plan-details"></s-text>
+            <s-text color="subdued" id="shop-domain"></s-text>
+          </s-stack>
+        </s-section>
+
+        <s-section heading="Usage" id="usage-section">
+          <s-stack gap="large" id="usage-list"></s-stack>
+        </s-section>
+
+        <s-section heading="Plan limits" id="limits-section">
+          <s-stack gap="small" id="limits-list"></s-stack>
+        </s-section>
+      </div>
+    </s-page>
+  </body>
+</html>

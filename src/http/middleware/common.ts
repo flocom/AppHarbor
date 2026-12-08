@@ -1,0 +1,66 @@
+import type { Context, MiddlewareHandler } from 'hono';
+import { randomUUID } from 'node:crypto';
+import type { Ctx } from '../../context.js';
+import type { HonoEnv } from '../types.js';
+import { logger } from '../../lib/logger.js';
+import { hitRateLimit } from '../../lib/rate-limit.js';
+
+export function clientIp(c: Context): string {
+  // Behind Cloudflare Tunnel: CF-Connecting-IP is set by Cloudflare.
+  return (
+    c.req.header('cf-connecting-ip') ?? c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown'
+  );
+}
+
+export const requestContext: MiddlewareHandler<HonoEnv> = async (c, next) => {
+  const requestId = c.req.header('cf-ray') ?? randomUUID();
+  c.set('requestId', requestId);
+  c.set('log', logger.child({ req_id: requestId }));
+  const start = performance.now();
+  await next();
+  const log = c.get('log');
+  const ms = Math.round(performance.now() - start);
+  const line = { method: c.req.method, path: c.req.path, status: c.res.status, ms };
+  if (c.res.status >= 500) log.error(line, 'request');
+  else if (c.req.path === '/healthz' || c.req.path === '/readyz') log.debug(line, 'request');
+  else log.info(line, 'request');
+};
+
+/** Baseline security headers on every response. HTML routes add their own CSP. */
+export const securityHeaders: MiddlewareHandler<HonoEnv> = async (c, next) => {
+  await next();
+  const h = c.res.headers;
+  h.set('X-Content-Type-Options', 'nosniff');
+  h.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+  h.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  h.set('Cross-Origin-Resource-Policy', 'same-site');
+  h.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (!h.has('Content-Security-Policy'))
+    h.set('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+  if (!h.has('Cache-Control')) h.set('Cache-Control', 'no-store');
+  h.delete('X-Powered-By');
+};
+
+export function globalRateLimit(ctx: Ctx): MiddlewareHandler<HonoEnv> {
+  return async (c, next) => {
+    if (c.req.path === '/healthz' || c.req.path === '/readyz') return next();
+    const r = await hitRateLimit(ctx.redis, 'ip', clientIp(c), ctx.env.GLOBAL_RATE_LIMIT_PER_MINUTE);
+    if (!r.allowed) {
+      c.header('Retry-After', String(r.retryAfter));
+      return c.json({ error: 'rate_limited' }, 429);
+    }
+    return next();
+  };
+}
+
+/** Resolve :slug to a loaded app (404 for unknown/invalid apps). */
+export function resolveApp(ctx: Ctx): MiddlewareHandler<HonoEnv> {
+  return async (c, next) => {
+    const slug = c.req.param('slug');
+    const app = slug ? ctx.registry.get(slug) : undefined;
+    if (!app) return c.json({ error: 'not_found' }, 404);
+    c.set('app', app);
+    c.set('log', c.get('log').child({ slug: app.config.slug }));
+    return next();
+  };
+}

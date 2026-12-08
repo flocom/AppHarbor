@@ -1,0 +1,271 @@
+# Shopify App Host — production stack (Oracle Cloud ARM64 / any linux/arm64 or amd64 host).
+#
+#   docker compose up -d --build
+#
+# Design notes
+# * No published ports. The only way in is the Cloudflare Tunnel (cloudflared dials out to
+#   Cloudflare; the public hostname -> http://app-host:3000 route is set in the dashboard).
+# * No fixed per-container limits. The whole stack runs inside the systemd slice
+#   `shopify-apps.slice` (created by scripts/install-slice.sh) which caps the stack as a whole
+#   (MemoryHigh/MemoryMax/CPUQuota as a percentage of the machine). Docker must use the
+#   systemd cgroup driver for `cgroup_parent: shopify-apps.slice` to land in that slice.
+# * Inside the slice, each service is sized from the budget computed once at startup by the
+#   one-shot `budget` container (written to the `budget` volume as budget.env).
+# * oom_score_adj decides who dies first if the slice hits MemoryMax: worker, then app-host;
+#   postgres and redis are protected.
+#
+# Secrets/config come from ./.env (see .env.example). Compose also reads ./.env for the
+# ${VAR} interpolation below.
+
+name: shopify-app-host
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: '10m'
+    max-file: '3'
+
+x-app-image: &app-image
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: shopify-app-host:local
+
+services:
+  # ---------------------------------------------------------------------------
+  # One-shot init container: computes the resource budget from host RAM/CPUs and
+  # APPHOST_MEMORY_PERCENT / APPHOST_CPU_PERCENT, writes /run/budget/budget.env, exits.
+  # (Inside a container /proc/meminfo and the CPU count show the HOST, which is what we want.)
+  # ---------------------------------------------------------------------------
+  budget:
+    <<: *app-image
+    entrypoint: ['node', 'dist/cli/budget.js']
+    command: ['--out', '/run/budget/budget.env']
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      APPHOST_MEMORY_PERCENT: ${APPHOST_MEMORY_PERCENT:-40}
+      APPHOST_CPU_PERCENT: ${APPHOST_CPU_PERCENT:-50}
+    volumes:
+      - budget:/run/budget
+    network_mode: none
+    restart: 'no'
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    cgroup_parent: shopify-apps.slice
+    oom_score_adj: 0
+    deploy:
+      resources:
+        reservations:
+          memory: 16M
+    logging: *logging
+
+  postgres:
+    image: postgres:16-alpine
+    entrypoint: ['sh', '/docker/postgres-entrypoint.sh']
+    environment:
+      POSTGRES_USER: apphost
+      POSTGRES_DB: apphost
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - budget:/run/budget:ro
+      - ./docker/postgres-entrypoint.sh:/docker/postgres-entrypoint.sh:ro
+    networks: [backend]
+    depends_on:
+      budget:
+        condition: service_completed_successfully
+    shm_size: 128m
+    stop_grace_period: 60s
+    healthcheck:
+      # -h 127.0.0.1 (TCP) so the check stays red while initdb's temporary socket-only
+      # server is running on first boot.
+      test: ['CMD', 'pg_isready', '-h', '127.0.0.1', '-U', 'apphost', '-d', 'apphost']
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
+    restart: unless-stopped
+    cgroup_parent: shopify-apps.slice
+    oom_score_adj: -500
+    deploy:
+      resources:
+        reservations:
+          memory: 128M
+    logging: *logging
+
+  redis:
+    image: redis:7-alpine
+    entrypoint: ['sh', '/docker/redis-entrypoint.sh']
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+      # Lets `redis-cli` (healthcheck, `docker compose exec redis redis-cli`) authenticate
+      # without putting the password on a command line.
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    volumes:
+      - redisdata:/data
+      - budget:/run/budget:ro
+      - ./docker/redis-entrypoint.sh:/docker/redis-entrypoint.sh:ro
+    networks: [backend]
+    depends_on:
+      budget:
+        condition: service_completed_successfully
+    stop_grace_period: 30s
+    healthcheck:
+      test: ['CMD-SHELL', 'redis-cli -h 127.0.0.1 ping | grep -q PONG']
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    restart: unless-stopped
+    cgroup_parent: shopify-apps.slice
+    oom_score_adj: -500
+    deploy:
+      resources:
+        reservations:
+          memory: 32M
+    logging: *logging
+
+  app-host:
+    <<: *app-image
+    command: ['server']
+    init: true
+    env_file: [.env]
+    environment:
+      NODE_ENV: production
+      APPS_DIR: /app/apps
+      SERVICE_NAME: app-host
+      # Built from the passwords so they are defined once in .env (use hex/alphanumeric passwords).
+      DATABASE_URL: postgres://apphost:${POSTGRES_PASSWORD}@postgres:5432/apphost
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+    volumes:
+      - ./apps:/app/apps:ro
+      - budget:/run/budget:ro
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    # backend: postgres/redis (no internet). edge: egress to Shopify APIs + reachable by cloudflared.
+    networks: [backend, edge]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    stop_grace_period: 30s
+    healthcheck:
+      # Slim image has no curl/wget: use Node's built-in fetch.
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/healthz',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+    cgroup_parent: shopify-apps.slice
+    oom_score_adj: 500
+    deploy:
+      resources:
+        reservations:
+          memory: 128M
+    logging: *logging
+
+  worker:
+    <<: *app-image
+    command: ['worker']
+    init: true
+    env_file: [.env]
+    environment:
+      NODE_ENV: production
+      APPS_DIR: /app/apps
+      SERVICE_NAME: worker
+      # Built from the passwords so they are defined once in .env (use hex/alphanumeric passwords).
+      DATABASE_URL: postgres://apphost:${POSTGRES_PASSWORD}@postgres:5432/apphost
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+    volumes:
+      - ./apps:/app/apps:ro
+      - budget:/run/budget:ro
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    networks: [backend, edge]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      # app-host applies the SQL migrations at boot (advisory lock) before it reports
+      # healthy; waiting for it avoids the worker starting against an empty schema.
+      app-host:
+        condition: service_healthy
+    stop_grace_period: 30s
+    healthcheck:
+      # The worker touches /tmp/worker-heartbeat every 30s; healthy if younger than 120s.
+      test:
+        - CMD
+        - node
+        - -e
+        - "try{process.exit(Date.now()-require('node:fs').statSync('/tmp/worker-heartbeat').mtimeMs<120000?0:1)}catch{process.exit(1)}"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+    restart: unless-stopped
+    cgroup_parent: shopify-apps.slice
+    oom_score_adj: 800
+    deploy:
+      resources:
+        reservations:
+          memory: 64M
+    logging: *logging
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.0
+    # Metrics/readiness server bound to the container's loopback only (not reachable from
+    # other containers, never published). /ready returns 200 once >= 1 edge connection is up.
+    command: ['tunnel', '--no-autoupdate', '--metrics', '127.0.0.1:2000', 'run']
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?CLOUDFLARE_TUNNEL_TOKEN must be set in .env}
+    networks: [edge]
+    depends_on:
+      app-host:
+        condition: service_healthy
+    healthcheck:
+      # The image is distroless (no shell/curl). `cloudflared tunnel ready` (cloudflared
+      # >= 2024.11) queries the /ready endpoint of the metrics server and exits non-zero
+      # unless it returns 200.
+      test: ['CMD', 'cloudflared', 'tunnel', '--metrics', '127.0.0.1:2000', 'ready']
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    cgroup_parent: shopify-apps.slice
+    oom_score_adj: 0
+    deploy:
+      resources:
+        reservations:
+          memory: 32M
+    logging: *logging
+
+networks:
+  # Postgres/Redis live here only: no route to the internet, no published ports.
+  backend:
+    internal: true
+  # Egress (Shopify APIs, Cloudflare edge) and the cloudflared -> app-host hop.
+  edge: {}
+
+volumes:
+  pgdata:
+  redisdata:
+  budget:

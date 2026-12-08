@@ -1,0 +1,40 @@
+{
+  "slug": "demo-timer",
+  "name": "Demo Timer",
+  "client_id": "replace-with-your-client-id",
+  "client_secret_env": "DEMO_TIMER_CLIENT_SECRET",
+  "app_handle": "demo-timer",
+  "api_version": "2026-10",
+  "scopes": [],
+  "default_plan": "free",
+  "plans": {
+    "free": {
+      "label": "Free",
+      "shopify_plan_names": ["Free"],
+      "shopify_plan_handles": ["free"],
+      "limits": { "views": 1000, "timers": 1 }
+    },
+    "starter": {
+      "label": "Starter",
+      "shopify_plan_names": ["Starter"],
+      "shopify_plan_handles": ["starter"],
+      "limits": { "views": 20000, "timers": 10 }
+    },
+    "pro": {
+      "label": "Pro",
+      "shopify_plan_names": ["Pro"],
+      "shopify_plan_handles": ["pro"],
+      "limits": { "views": null, "timers": null }
+    }
+  },
+  "metrics": {
+    "views": { "label": "Timer views", "reset": "monthly", "max_increment": 500 }
+  },
+  "on_exceed": {
+    "actions": ["metafield", "banner"],
+    "metafield": { "namespace": "$app", "key": "quota" },
+    "banner_message": "Your countdown timers reached this month's view limit and are hidden on your storefront. Upgrade your plan to show them again."
+  },
+  "proxy": { "rate_limit_per_minute": 120, "max_events_per_batch": 100 },
+  "api": { "rate_limit_per_minute": 300 }
+}

@@ -1,0 +1,5 @@
+dist
+node_modules
+coverage
+apps/**/web/**
+package-lock.json

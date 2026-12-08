@@ -1,0 +1,8 @@
+/* Polaris web components handle the look; this only guarantees that `hidden` always hides. */
+[hidden] {
+  display: none !important;
+}
+
+#loading {
+  padding-block: 2rem;
+}
