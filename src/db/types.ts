@@ -120,6 +120,147 @@ export interface AuditLogTable {
   actor: string;
   action: string;
   details: Json;
+  ip: string | null;
+}
+
+// ---- Platform (migration 0003) ----
+
+export interface PlatformSettingsTable {
+  key: string;
+  value_encrypted: string;
+  updated_at: Generated<Date>;
+  updated_by: string | null;
+}
+
+export type DeployedAppStatus = 'new' | 'deploying' | 'live' | 'failed' | 'paused' | 'deleting';
+export type BuildMode = 'auto' | 'dockerfile' | 'node';
+
+export interface DeployedAppsTable {
+  id: Generated<string>;
+  slug: string;
+  name: string;
+  repo_full_name: string;
+  branch: Generated<string>;
+  root_dir: Generated<string>;
+  build_mode: Generated<BuildMode>;
+  dockerfile_path: Generated<string>;
+  port: Generated<number>;
+  healthcheck_path: Generated<string>;
+  hostname: string;
+  memory_mb: Generated<number>;
+  cpu_millis: Generated<number>;
+  auto_deploy: Generated<boolean>;
+  wants_database: Generated<boolean>;
+  wants_redis: Generated<boolean>;
+  status: Generated<DeployedAppStatus>;
+  current_deployment_id: string | null;
+  last_seen_sha: string | null;
+  last_checked_at: Date | null;
+  created_at: Generated<Date>;
+  updated_at: Generated<Date>;
+  deleted_at: Date | null;
+}
+
+export interface AppEnvVarsTable {
+  app_id: string;
+  key: string;
+  value_encrypted: string;
+  is_secret: Generated<boolean>;
+  updated_at: Generated<Date>;
+}
+
+export type DeploymentStatus =
+  'queued' | 'building' | 'deploying' | 'live' | 'failed' | 'superseded' | 'cancelled';
+export type DeploymentTrigger = 'auto' | 'manual' | 'rollback' | 'config';
+
+export interface DeploymentsTable {
+  id: Generated<string>;
+  app_id: string;
+  commit_sha: string | null;
+  commit_message: string | null;
+  trigger: DeploymentTrigger;
+  requested_by: string | null;
+  status: Generated<DeploymentStatus>;
+  image_ref: string | null;
+  rollback_of: string | null;
+  error: string | null;
+  created_at: Generated<Date>;
+  started_at: Date | null;
+  finished_at: Date | null;
+}
+
+export interface DeploymentLogsTable {
+  deployment_id: string;
+  seq: number;
+  at: Generated<Date>;
+  stream: Generated<'build' | 'deploy' | 'system'>;
+  line: string;
+}
+
+export interface AppDatabasesTable {
+  app_id: string;
+  db_name: string;
+  role_name: string;
+  password_encrypted: string;
+  created_at: Generated<Date>;
+}
+
+export interface AdminUsersTable {
+  id: Generated<string>;
+  email: string;
+  display_name: string;
+  created_at: Generated<Date>;
+  disabled_at: Date | null;
+}
+
+export interface AdminPasskeysTable {
+  credential_id: string;
+  user_id: string;
+  public_key: Buffer;
+  counter: Generated<string>;
+  transports: Generated<string[]>;
+  name: Generated<string>;
+  created_at: Generated<Date>;
+  last_used_at: Date | null;
+}
+
+export interface AdminSessionsTable {
+  token_hash: string;
+  user_id: string;
+  created_at: Generated<Date>;
+  expires_at: Date;
+  last_seen_at: Generated<Date>;
+  ip: string | null;
+  user_agent: string | null;
+}
+
+export type PlatformJobKind =
+  | 'deploy'
+  | 'rollback'
+  | 'restart_app'
+  | 'delete_app'
+  | 'sync_repos'
+  | 'platform_update'
+  | 'platform_pg_major_upgrade'
+  | 'platform_backup';
+export type PlatformJobStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
+
+export interface PlatformJobsTable {
+  id: Generated<string>;
+  kind: PlatformJobKind;
+  payload: Generated<Json>;
+  status: Generated<PlatformJobStatus>;
+  requested_by: string;
+  created_at: Generated<Date>;
+  started_at: Date | null;
+  finished_at: Date | null;
+  result: Json | null;
+}
+
+export interface PlatformStatusTable {
+  component: string;
+  state: Json;
+  updated_at: Generated<Date>;
 }
 
 export interface Database {
@@ -131,6 +272,17 @@ export interface Database {
   webhook_events: WebhookEventsTable;
   gdpr_requests: GdprRequestsTable;
   audit_log: AuditLogTable;
+  platform_settings: PlatformSettingsTable;
+  deployed_apps: DeployedAppsTable;
+  app_env_vars: AppEnvVarsTable;
+  deployments: DeploymentsTable;
+  deployment_logs: DeploymentLogsTable;
+  app_databases: AppDatabasesTable;
+  admin_users: AdminUsersTable;
+  admin_passkeys: AdminPasskeysTable;
+  admin_sessions: AdminSessionsTable;
+  platform_jobs: PlatformJobsTable;
+  platform_status: PlatformStatusTable;
 }
 
 export type ShopRow = Selectable<ShopsTable>;
