@@ -1,0 +1,143 @@
+import { z } from 'zod';
+
+/**
+ * Input rules shared by the console API (pure, unit tested). They mirror the CHECK constraints
+ * of migrations/0003_platform.sql and the deployer's own rules (src/platform/shared): keep them
+ * identical.
+ */
+export const SLUG_RE = /^[a-z][a-z0-9-]{1,38}[a-z0-9]$/;
+export const ENV_KEY_RE = /^[A-Z_][A-Z0-9_]{0,127}$/;
+export const REPO_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
+/** Git branch names: a conservative subset of git-check-ref-format. */
+export const BRANCH_RE = /^(?!\/|.*\/$|.*\/\/|.*\.\.|.*@\{|.*\.lock$|.*\.$)[A-Za-z0-9._/-]{1,200}$/;
+/** Commit SHA or ref accepted for "deploy this ref". */
+export const REF_RE = /^(?:[0-9a-f]{7,40}|[A-Za-z0-9._/-]{1,200})$/;
+export const EMAIL_MAX = 254;
+
+export function isValidSlug(s: string): boolean {
+  return SLUG_RE.test(s);
+}
+
+export function isValidEnvKey(k: string): boolean {
+  return ENV_KEY_RE.test(k);
+}
+
+export function isValidRepo(r: string): boolean {
+  if (!REPO_RE.test(r)) return false;
+  const [owner, name] = r.split('/') as [string, string];
+  return ![owner, name].some((p) => p === '.' || p === '..' || p.endsWith('.git'));
+}
+
+export function appHostname(slug: string, baseDomain: string): string {
+  if (!isValidSlug(slug)) throw new Error('invalid slug');
+  return `${slug}.${baseDomain}`;
+}
+
+/** Relative directory inside the repository: no absolute path, no "..", no backslash. */
+export function isSafeRelativePath(p: string): boolean {
+  if (p === '.') return true;
+  if (!/^[A-Za-z0-9._/-]{1,200}$/.test(p)) return false;
+  if (p.startsWith('/')) return false;
+  return !p.split('/').some((seg) => seg === '..' || seg === '');
+}
+
+/** URL path for the health check: starts with "/", no scheme/host, no spaces. */
+export function isValidHealthPath(p: string): boolean {
+  return /^\/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]{0,200}$/.test(p) && !p.startsWith('//');
+}
+
+export function normalizeEmail(e: string): string {
+  return e.trim().toLowerCase();
+}
+
+/** Derive a slug suggestion from a display name. */
+export function slugify(name: string): string {
+  let s = name
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .replace(/-{2,}/g, '-');
+  if (!/^[a-z]/.test(s)) s = `app-${s}`;
+  s = s.slice(0, 40).replace(/-+$/, '');
+  while (s.length < 3) s += 'x';
+  return s;
+}
+
+// ---- zod schemas (API inputs) ----
+
+export const slugSchema = z.string().refine(isValidSlug, 'invalid slug');
+export const envKeySchema = z
+  .string()
+  .refine(isValidEnvKey, 'invalid key (A-Z, 0-9, _; not starting with a digit)');
+export const repoSchema = z.string().trim().refine(isValidRepo, 'repository must be "owner/name"');
+export const branchSchema = z.string().trim().regex(BRANCH_RE, 'invalid branch name');
+export const relPathSchema = z
+  .string()
+  .trim()
+  .refine(isSafeRelativePath, 'must be a relative path inside the repository');
+export const healthPathSchema = z
+  .string()
+  .trim()
+  .refine(isValidHealthPath, 'must be a URL path starting with /');
+
+export const appSettingsSchema = z.strictObject({
+  name: z.string().trim().min(1).max(120),
+  branch: branchSchema,
+  root_dir: relPathSchema,
+  build_mode: z.enum(['auto', 'dockerfile', 'node']),
+  dockerfile_path: relPathSchema,
+  port: z.number().int().min(1).max(65535),
+  healthcheck_path: healthPathSchema,
+  memory_mb: z.number().int().min(64).max(16384),
+  cpu_millis: z.number().int().min(50).max(16000),
+  auto_deploy: z.boolean(),
+  wants_database: z.boolean(),
+  wants_redis: z.boolean(),
+});
+
+export const createAppSchema = appSettingsSchema
+  .partial()
+  .required({ name: true })
+  .extend({ slug: slugSchema, repo_full_name: repoSchema });
+
+export const updateAppSchema = appSettingsSchema.partial();
+
+export const envChangeSchema = z.strictObject({
+  set: z
+    .array(
+      z.strictObject({
+        key: envKeySchema,
+        value: z.string().max(32 * 1024),
+        is_secret: z.boolean(),
+      }),
+    )
+    .max(200)
+    .default([]),
+  delete: z.array(envKeySchema).max(200).default([]),
+});
+
+export const githubTokenSchema = z
+  .string()
+  .trim()
+  .regex(
+    /^(github_pat_[A-Za-z0-9_]{20,255}|gh[pousr]_[A-Za-z0-9]{30,255})$/,
+    'not a GitHub token (expected github_pat_… or ghp_…)',
+  );
+
+export const emailSchema = z
+  .string()
+  .trim()
+  .max(EMAIL_MAX)
+  .pipe(z.email())
+  .transform((e) => normalizeEmail(e));
+
+export const passkeyNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(60)
+  .regex(/^[\p{L}\p{N} ._'()-]+$/u, "letters, digits, spaces and ._'()- only");
+
+export const displayNameSchema = z.string().trim().min(1).max(80);

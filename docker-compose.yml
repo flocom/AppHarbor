@@ -308,6 +308,68 @@ services:
           memory: 64M
     logging: *logging
 
+  # ===========================================================================
+  # Admin console (src/console): web UI + JSON API on :3100, reached only through the
+  # Cloudflare Tunnel (public hostname CONSOLE_HOSTNAME -> http://console:3100, on the
+  # `edge` network) behind a Cloudflare Access application + passkeys.
+  # It never touches Docker or the host: it reads/writes database rows and enqueues
+  # platform_jobs that the deployer / host updater execute. No published port.
+  # Same image; the `console` entrypoint role caps the heap (CONSOLE_MAX_OLD_SPACE_MB,
+  # default 128) and the pg pool (CONSOLE_PG_POOL_MAX, default 3), then runs
+  # `node dist/console/server.js`.
+  # ===========================================================================
+  console:
+    <<: *app-image
+    command: ['console']
+    init: true
+    env_file: [.env]
+    environment:
+      NODE_ENV: production
+      SERVICE_NAME: console
+      CONSOLE_PORT: '3100'
+      DATABASE_URL: postgres://apphost:${POSTGRES_PASSWORD}@postgres:5432/apphost
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+    volumes:
+      - budget:/run/budget:ro
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    # backend: postgres/redis. edge: reachable by the proxy + egress to api.github.com and the
+    # Cloudflare Access certs endpoint.
+    networks: [backend, edge]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      # app-host-blue applies the SQL migrations (incl. the admin_* / platform tables) at boot.
+      app-host-blue:
+        condition: service_healthy
+    # > DRAIN_DELAY_MS (3s) + SHUTDOWN_TIMEOUT_MS (15s) + margin.
+    stop_grace_period: 30s
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3100/healthz',{signal:AbortSignal.timeout(3000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
+      interval: 10s
+      timeout: 4s
+      retries: 3
+      start_period: 30s
+      start_interval: 2s
+    restart: unless-stopped
+    cgroup_parent: shopify-apps.slice
+    oom_score_adj: 600
+    deploy:
+      resources:
+        reservations:
+          memory: 48M
+    logging: *logging
+  # ======================= end of the admin console block =====================
+
   cloudflared:
     image: cloudflare/cloudflared:2026.12.0
     # Metrics/readiness server bound to the container's loopback only (not reachable from

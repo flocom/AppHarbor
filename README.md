@@ -27,13 +27,14 @@ config file. Adding an app requires no code change.**
 6. [Billing, quotas and the blocking metafield](#billing-quotas-and-the-blocking-metafield)
 7. [Deploying on Oracle Cloud + Cloudflare Tunnel](#deploying-on-oracle-cloud--cloudflare-tunnel)
 8. [Automatic updates (zero downtime)](#automatic-updates-zero-downtime)
-9. [Resource caps](#resource-caps)
-10. [Backups and restore](#backups-and-restore)
-11. [Key rotation](#key-rotation)
-12. [Security model](#security-model)
-13. [Development and tests](#development-and-tests)
-14. [Troubleshooting](#troubleshooting)
-15. [Assumptions and Shopify doc uncertainties](#assumptions-and-shopify-doc-uncertainties)
+9. [Admin console](#admin-console)
+10. [Resource caps](#resource-caps)
+11. [Backups and restore](#backups-and-restore)
+12. [Key rotation](#key-rotation)
+13. [Security model](#security-model)
+14. [Development and tests](#development-and-tests)
+15. [Troubleshooting](#troubleshooting)
+16. [Assumptions and Shopify doc uncertainties](#assumptions-and-shopify-doc-uncertainties)
 
 ---
 
@@ -428,6 +429,64 @@ postgres redis cloudflared` (a short interruption; a Postgres **major** upgrade 
   `lb_try_duration` (15 s) for a healthy colour gets a 502.
 
 ---
+
+## Admin console
+
+A web console (service `console`, `src/console/`) to manage the platform from a browser: deployed apps (create from a GitHub repository, deploy, redeploy, restart, logs, environment variables), the built-in apps, platform health, **manual Docker stack updates**, backups, settings and the audit log.
+
+The console **never touches Docker or the host**. It only reads and writes database rows and enqueues `platform_jobs`; the deployer and the host updater (`scripts/auto-update.sh`) do the actual work and report back through `platform_status`.
+
+### Pages
+
+| Page          | What it does                                                                                                                                                                                                                         |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Dashboard     | Alerts (failed deploys, unhealthy or stale components, old backup, GitHub token, **update available**), app counts, components, recent deployments and activity.                                                                     |
+| Apps          | Deployed apps: create from a repository picker, deploy / redeploy / restart, deployments with build logs, live logs, environment variables (secrets encrypted at rest, reveal needs a passkey), settings, typed-confirmation delete. |
+| Built-in apps | Apps served by app-host from `apps/`: shops, plans, usage and quotas.                                                                                                                                                                |
+| Platform      | **Updates** (see below), components, backups ("Backup now"), PostgreSQL major upgrade (typed confirmation), job queue.                                                                                                               |
+| Settings      | GitHub token (validated against GitHub, never shown again), my passkeys, my sessions, administrators (invite with a one-time link).                                                                                                  |
+| Audit log     | Every state change with actor, IP and time. Secret values never appear.                                                                                                                                                              |
+
+### Manual Docker stack updates
+
+The Platform page has an **Updates** section, and the header shows a badge (and the Platform menu entry a counter) when a newer image is available or an update is running:
+
+- **Components table**: for each of app-host, worker, deployer, console, proxy, postgres, redis, haproxy, etcd and cloudflared, the current version and digest, the available version and digest, health and last check, read from the `platform_status` rows the updater writes.
+- **Check for updates** enqueues `platform_update` with `{"check_only": true}`.
+- **Update everything now** and the per-component **Update** button enqueue `platform_update` with `{"components": [...]}`. Both need a passkey step-up and a confirmation that explains the zero-downtime rollout and the automatic rollback.
+- When the updater is **paused** (for example after repeated failures), the button becomes **Update anyway…**: a second confirmation (checkbox + typing `UPDATE ANYWAY`) sends `override_pause: true` for that run only.
+- Buttons are disabled while a `platform_update` job is queued or running, and the server refuses a second one (`409 update_in_progress`).
+- **Live progress** (polled every 2.5 s while busy): updater state, current step, elapsed time, the log tail, then the per-component result (updated / up to date / failed and rolled back / skipped bad image).
+- **History** of past update jobs with details. Every trigger is audited (`platform.update_check`, `platform.update`).
+
+### Security model of the console
+
+1. **Cloudflare Access first.** Every request (pages and API) must carry a valid `Cf-Access-Jwt-Assertion` (RS256, keys from `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`, audience = the application AUD, issuer = the team domain). The email in the token must belong to an enabled console admin. `/healthz` is the only open path.
+2. **Then a passkey** (WebAuthn, user verification required, origin and RP ID pinned to `https://CONSOLE_HOSTNAME`, signature counter checked). Sessions live in Postgres as SHA-256 hashes of a random token in a `__Host-console_session` cookie (Secure, HttpOnly, SameSite=Strict); 30 minutes idle, 12 hours maximum.
+3. **Step-up**: revealing or changing secrets, deleting an app, the GitHub token, inviting admins, applying stack updates and the PostgreSQL major upgrade need a passkey re-authentication within the last 5 minutes.
+4. **CSRF**: `Origin` (or `Sec-Fetch-Site: same-origin`) must match, plus `X-Requested-With`, and only JSON bodies are accepted.
+5. **Rate limits** per IP and per (email, IP) on authentication, with an exponential lockout after 5 failed passkey attempts.
+6. **Headers**: strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`), HSTS, `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, COOP/CORP, a restrictive Permissions-Policy and `Cache-Control: no-store` on everything but the hashed assets. No inline script or style; assets carry SRI hashes.
+7. **Secrets**: environment variables and the GitHub token are encrypted with AES-256-GCM (`TOKEN_ENCRYPTION_KEYS`, bound to their app and key name). The GitHub token is never sent to the browser. Audit rows and logs carry key names, never values, and log lines are redacted.
+
+### Setup
+
+1. **Cloudflare Zero Trust** → Access → Applications → _Add an application_ → _Self-hosted_:
+   - Application domain: your console hostname (for example `console.example.com`).
+   - Policy: _Allow_, include **Emails** = the administrators' addresses (keep it to named emails, not a whole domain).
+   - Session duration: 24 hours or less.
+   - Copy the **Application Audience (AUD) Tag** into `CF_ACCESS_AUD`, and your team domain (`<team>.cloudflareaccess.com`) into `CF_ACCESS_TEAM_DOMAIN`.
+2. **Tunnel**: add a public hostname `console.example.com` → `http://console:3100` to the existing Cloudflare Tunnel. Never publish the console without the Access application in front of it.
+3. Set `CONSOLE_HOSTNAME` and `PLATFORM_BASE_DOMAIN` in `.env`, then `docker compose up -d console`.
+4. Create the first administrator and open the printed one-time link (valid 15 minutes, for that email only) to register a passkey:
+
+   ```bash
+   docker compose exec console node dist/console/cli/bootstrap.js --email you@example.com --name "Your Name"
+   ```
+
+   Register a second passkey (a hardware key or another device) from Settings as a backup. Further administrators are invited from Settings.
+
+Local development: `npm run console:dev` with `NODE_ENV=development`, `CONSOLE_DEV_INSECURE_NO_ACCESS=1`, `CONSOLE_DEV_ACCESS_EMAIL=you@example.com` and `CONSOLE_DEV_ORIGIN=http://localhost:3100` (all three are refused when `NODE_ENV=production`), and `npm run build:console-web` for the front-end.
 
 ## Resource caps
 

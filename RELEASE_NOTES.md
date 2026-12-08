@@ -1,3 +1,11 @@
+## Unreleased: admin console
+
+- **New `console` service** (`src/console/`, port 3100, published through the Cloudflare Tunnel behind a **Cloudflare Access** application): manage deployed apps (create from a GitHub repository, deploy, redeploy, restart, build and live logs, encrypted environment variables, delete), the built-in apps, platform health, backups, the PostgreSQL major upgrade, settings and the audit log.
+- **Manual Docker stack updates** from the Platform page: per-component versions and digests, "Check for updates", "Update everything now" or per component (passkey step-up and confirmation), "Update anyway" with a second confirmation when the updater is paused, live progress (state, step, log tail, elapsed time, per-component result), history, and a header / dashboard badge when an update is available.
+- **Security**: Cloudflare Access JWT verification, then passkeys (WebAuthn) with 5-minute step-up for sensitive actions, strict CSRF checks, rate limits with lockout, audit rows for every change, strict CSP without inline code, secrets encrypted with `TOKEN_ENCRYPTION_KEYS` and never returned (the GitHub token never reaches the browser).
+- The console never touches Docker or the host: it writes database rows and enqueues `platform_jobs` (`deploy`, `restart`, `delete_app`, `platform_update`, `platform_backup`, `pg_major_upgrade`, ...).
+- **Setup**: create the Access application, add the tunnel hostname `→ http://console:3100`, set `CONSOLE_HOSTNAME`, `PLATFORM_BASE_DOMAIN`, `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD`, run `docker compose up -d console`, then `docker compose exec console node dist/console/cli/bootstrap.js --email you@example.com --name "Your Name"` and open the one-time link. See "Admin console" in the README.
+
 ## Unreleased: zero-downtime automatic updates
 
 - **CI** (`.github/workflows/ci.yml`): lint, format, typecheck, unit and integration tests (Postgres 16 + Redis 7) run once per push (no duplicate pull-request run, superseded runs cancelled, docs-only changes skipped). When the tests pass on the default branch or a `v*` tag, a multi-arch image (linux/arm64 + linux/amd64) is pushed to `ghcr.io/<owner>/appharbor` (`latest` and `<branch>` on the default branch, `sha-<short>`, semver for `v*` tags).

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 #
-# Shopify App Host image (app-host, worker and the one-shot budget container all use it).
+# Shopify App Host image (app-host, worker, admin console and the one-shot budget container all use it).
 # Multi-arch: node:22-bookworm-slim is published for linux/amd64 and linux/arm64, so this
 # builds natively on Oracle Cloud Ampere (arm64) hosts. No native addons are required.
 #
@@ -26,7 +26,9 @@ RUN --mount=type=cache,target=/root/.npm npm ci
 # --- build: compile src/ -> dist/ ---
 FROM deps AS build
 COPY tsconfig.json tsconfig.build.json ./
+COPY scripts/build-console-web.mjs ./scripts/
 COPY src ./src
+# tsc -> dist/, then the admin console front-end (esbuild) -> dist/console/public (hashed assets).
 RUN npm run build
 
 # --- prod-deps: production dependencies only (equivalent to pruning dev deps, but cleaner
