@@ -106,6 +106,8 @@ export const EnvSchema = z.object({
   DEPLOYER_LOGS_INTERVAL_SECONDS: z.coerce.number().int().min(0).max(3600).default(15),
   DEPLOYER_LOGS_LINES: z.coerce.number().int().min(10).max(5000).default(500),
   DEPLOYER_CADDY_ADMIN_SOCKET: z.string().default('/run/caddy-admin/admin.sock'),
+  /** Admin sockets of every proxy instance (comma separated); overrides DEPLOYER_CADDY_ADMIN_SOCKET. */
+  DEPLOYER_CADDY_ADMIN_SOCKETS: z.string().optional(),
   DEPLOYER_CADDY_APPS_FILE: z.string().default('/run/caddy-apps/apps.caddy'),
   DEPLOYER_CADDYFILE: z.string().default('/etc/caddy/Caddyfile'),
   /** Docker API endpoint of the deployer: the docker-guard socket, never the raw Docker socket. */

@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { computeAlerts } from '../../../src/console/lib/status.js';
 import {
+  COMPONENT_OUTCOMES,
   UPDATE_COMPONENTS,
   hasUpdate,
   isUpdateComponent,
   normalizeComponents,
+  outcomeOf,
   parseUpdateResult,
   shortDigest,
   updateRows,
@@ -136,6 +138,87 @@ describe('update helpers', () => {
     ]);
     expect(parseUpdateResult(null)).toEqual([]);
     expect(parseUpdateResult('garbage')).toEqual([]);
+  });
+
+  it('understands every status of the host updater (scripts/lib/platform.sh results_json)', () => {
+    const result = {
+      check_only: false,
+      components: {
+        'app-host': { status: 'updated', detail: 'sha256:aaaaaaaaaaaa -> sha256:bbbbbbbbbbbb' },
+        worker: { status: 'up-to-date', detail: 'sha256:bbbbbbbbbbbb' },
+        deployer: { status: 'update-available', detail: '' },
+        console: { status: 'not-deployed', detail: '' },
+        proxy: { status: 'failed-rolled-back', detail: 'kept 2.10.0; caddy:2.10.1@sha256:x marked bad' },
+        postgres: { status: 'skipped-manual-pin', detail: 'PG_IMAGE set by hand in .env' },
+        redis: { status: 'skipped-bad', detail: 'redis:8.2.3 failed before' },
+        haproxy: { status: 'check-failed', detail: 'registry unreachable' },
+        etcd: { status: 'failed', detail: 'rollback incomplete: manual action needed' },
+      },
+    };
+    expect(parseUpdateResult(result)).toEqual([
+      {
+        component: 'app-host',
+        outcome: 'updated',
+        from: 'sha256:aaaaaaaaaaaa',
+        to: 'sha256:bbbbbbbbbbbb',
+        message: null,
+      },
+      { component: 'worker', outcome: 'up_to_date', from: null, to: null, message: 'sha256:bbbbbbbbbbbb' },
+      { component: 'deployer', outcome: 'update_available', from: null, to: null, message: null },
+      { component: 'console', outcome: 'not_deployed', from: null, to: null, message: null },
+      {
+        component: 'proxy',
+        outcome: 'failed_rolled_back',
+        from: null,
+        to: null,
+        message: 'kept 2.10.0; caddy:2.10.1@sha256:x marked bad',
+      },
+      {
+        component: 'postgres',
+        outcome: 'skipped_manual_pin',
+        from: null,
+        to: null,
+        message: 'PG_IMAGE set by hand in .env',
+      },
+      {
+        component: 'redis',
+        outcome: 'skipped_bad_image',
+        from: null,
+        to: null,
+        message: 'redis:8.2.3 failed before',
+      },
+      {
+        component: 'haproxy',
+        outcome: 'check_failed',
+        from: null,
+        to: null,
+        message: 'registry unreachable',
+      },
+      {
+        component: 'etcd',
+        outcome: 'failed',
+        from: null,
+        to: null,
+        message: 'rollback incomplete: manual action needed',
+      },
+    ]);
+    // Every status maps to a known outcome (never "unknown").
+    for (const s of [
+      'updated',
+      'up-to-date',
+      'update-available',
+      'failed-rolled-back',
+      'skipped-bad',
+      'skipped-manual-pin',
+      'check-failed',
+      'not-deployed',
+      'failed',
+    ]) {
+      const o = outcomeOf(s);
+      expect(o).not.toBe('unknown');
+      expect(COMPONENT_OUTCOMES).toContain(o);
+    }
+    expect(outcomeOf('something-new')).toBe('unknown');
   });
 
   it('raises an info alert when updates are available', () => {

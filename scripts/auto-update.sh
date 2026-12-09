@@ -1,58 +1,65 @@
 #!/usr/bin/env bash
-# Zero-downtime self-update of the Shopify App Host stack. Safe to run from a systemd timer
-# every few minutes (see scripts/install-autoupdate.sh); idempotent, never overlaps itself.
+# Zero-downtime self-update of the Shopify App Host stack, and the host side of the console's
+# "update the stack now" button. Run by systemd timers (scripts/install-autoupdate.sh);
+# idempotent, never overlaps itself (one flock shared with backups and major upgrades).
 #
-#   scripts/auto-update.sh [--dry-run] [--force]
+#   scripts/auto-update.sh [--dry-run] [--force] [--check-only] [--components a,b,...]
+#   scripts/auto-update.sh --jobs
 #
-#   --dry-run  check for a new version and print what would be done; change nothing that runs
-#              (the registry is still queried, the local image tag is restored afterwards)
-#   --force    redeploy even when everything is up to date or the image is marked bad, and
-#              run even when updates are paused (also a handy rolling restart, e.g. after
-#              editing .env)
+#   (no mode)      timer run: check + update every component, then run queued console jobs
+#   --jobs         only claim and run queued platform_jobs (poller, every ~15 s); silent when idle
+#   --check-only   look for updates and publish them to platform_status; change nothing
+#   --components   limit to some of: app-host worker deployer console proxy postgres redis
+#                  haproxy etcd cloudflared
+#   --dry-run      like --check-only, plus show what would be done for the app tier
+#   --force        redeploy even when up to date or marked bad, run even when paused
 #
-# Flow
-#   1. Fetch the new version
-#        UPDATE_SOURCE=registry (default): optionally `git pull --ff-only` the deploy checkout
-#          (UPDATE_PULL_REPO=1, so docker-compose.yml / Caddyfile changes arrive too; a git
-#          failure is only a warning), then `docker pull $APP_IMAGE` (the image built by CI).
-#        UPDATE_SOURCE=git: `git fetch` + `git pull --ff-only` of UPDATE_GIT_BRANCH, then
-#          `docker compose build` when the checked-out commit changed.
-#   2. Compare the image ID used by the running app-host-blue with the new one, and the compose
-#      config hash of every managed service with its running container, and the Caddyfile
-#      checksum with the last deployed one. Nothing changed -> "up to date", exit 0.
-#      An image previously marked bad (failed rollout) is skipped.
-#   3. Tag the running image as <repo>:rollback (it is also kept as <repo>:current between
-#      runs: with the containerd image store an untagged image cannot be referenced), re-run
-#      the one-shot `budget` container.
-#   4. Rolling update, one service at a time, each with `--no-deps` (never touches anything
-#      else): app-host-blue, then app-host-green (compose stops the old container with
-#      SIGTERM -> it drains while Caddy routes everything to the other colour), each must
-#      become healthy within UPDATE_HEALTH_TIMEOUT; then the worker. The proxy goes first if it
-#      changed (graceful `caddy reload` if only the Caddyfile changed, recreate if its compose
-#      definition did), so it already routes with the new rules while the colours roll.
-#   5. On a failed health check: the local tag is pointed back at the previous image, the
-#      failed service (and any service already updated in this run) is recreated on it, the
-#      new image ID is recorded as bad, exit 1. A colour that was not reached yet is not touched.
-#   6. `docker image prune -f` (dangling images only; the :rollback tag is kept).
+# Components and how each is updated (always one container at a time, `--no-deps`)
+#   app-host / worker  APP_IMAGE (CI image, cosign-verified): blue then green (the proxy routes
+#                      around the colour being replaced), then the worker. Rollback image kept
+#                      as <repo>:rollback; a failed image is recorded as bad and skipped.
+#   deployer / console services on APP_IMAGE roll with the app tier, after the app-hosts and the
+#                      worker (docker-guard, deployer, then the console; the console is a single
+#                      instance: a few seconds of unavailability while it is recreated). One
+#                      that was ALREADY unhealthy before the run (e.g. console not configured
+#                      yet) is updated last, best effort, and never triggers a rollback of the
+#                      tier. Services with their own image (DEPLOYER_SERVICES below) are pulled
+#                      + recreated and put back on their previous image if unhealthy.
+#   proxy, haproxy, cloudflared  stateless pairs: one instance, wait healthy, then the other.
+#                      A recreated proxy / HAProxy is re-attached to the deployed apps' networks
+#                      (appnet-*) right away, copied from its peer, before the peer is touched.
+#   redis              replica first, Sentinel failover, then the old master; Sentinels last.
+#   postgres           Patroni: replica first, switchover, then the old leader. MINOR versions
+#                      only: the major is never changed here (scripts/pg-major-upgrade.sh).
+#   etcd               single member, recreated in place (Patroni rides it out: failsafe mode).
+#   Platform images are pinned as repo:tag@sha256 (managed block in the env file, see
+#   scripts/lib/platform.sh); a failed component is rolled back to its previous pin.
 #
-#   Never runs `docker compose down`, never touches postgres, redis, cloudflared or volumes.
+# Console jobs (platform_jobs, kind platform_*), claimed with FOR UPDATE SKIP LOCKED:
+#   platform_update            {check_only?, components?, override_pause?}
+#   platform_backup            scripts/pg-backup.sh backup
+#   platform_pg_major_upgrade  {target_major} -> scripts/pg-major-upgrade.sh (DOWNTIME)
+#   Progress goes to platform_status ('updater' row + one row per component); the job's
+#   result is a JSON object per component. Secrets never appear in argv or logs (redacted).
 #
 # Configuration (environment, else the stack's .env file; the environment wins)
-#   APP_IMAGE              image of budget/app-host/worker   (ghcr.io/flocom/appharbor:latest)
-#   UPDATE_SOURCE          registry | git                     (registry)
-#   UPDATE_HEALTH_TIMEOUT  seconds to wait for "healthy"     (120)
-#   UPDATE_GIT_BRANCH      branch to follow                   (the checked-out branch)
-#   UPDATE_GIT_REMOTE      remote to pull from                (origin)
-#   UPDATE_PULL_REPO       registry mode: also git pull       (1)
-#   UPDATE_STATE_DIR       lock, bad-image list, checksums    (<repo>/.update-state)
-#   UPDATE_SETTLE_SECONDS  pause after a colour is healthy so the proxy's 1s health check
-#                          puts it back in rotation before the next one stops (5)
-#   APPHOST_ENV_FILE       file these settings are read from  (<repo>/.env)
-#   UPDATE_SKIP_PULL       TESTING AID: 1 = do not git pull / docker pull, deploy whatever is
-#                          tagged $APP_IMAGE locally (offline tests of the rollout)  (0)
+#   APP_IMAGE                image of budget/app-host/worker   (ghcr.io/flocom/appharbor:latest)
+#   UPDATE_SOURCE            registry | git                    (registry)
+#   UPDATE_VERIFY_SIGNATURE  cosign keyless check of APP_IMAGE (1)
+#   UPDATE_SIGNATURE_REPO / UPDATE_SIGNATURE_BRANCH  expected CI identity (flocom/AppHarbor, main)
+#   UPDATE_PLATFORM          also update the platform components (1)
+#   UPDATE_HEALTH_TIMEOUT    seconds to wait for "healthy"     (120)
+#   UPDATE_SETTLE_SECONDS    pause between the two members of a pair (5)
+#   UPDATE_GIT_BRANCH / UPDATE_GIT_REMOTE  git mode           (checked-out branch, origin)
+#   UPDATE_PULL_REPO         registry mode: also git pull --ff-only (1)
+#   UPDATE_REGISTRY_MIRROR   fallback registry for Docker Hub images (mirror.gcr.io)
+#   UPDATE_PRUNE             prune dangling images after an update (1)
+#   UPDATE_STATE_DIR         lock, pause flag, bad images, logs (<repo>/.update-state)
+#   APPHOST_ENV_FILE         file these settings are read from  (<repo>/.env)
+#   UPDATE_SKIP_PULL         TESTING AID: deploy what is tagged locally (0)
 #
-# Pause updates: `touch <state dir>/paused` (remove the file to resume), or
-#   `sudo systemctl disable --now apphost-autoupdate.timer`.
+# Pause automatic updates: `touch <state dir>/paused` (remove to resume). Console jobs are then
+#   refused unless they carry override_pause: true.
 #
 # Exit codes: 0 updated / up to date / skipped / paused, 1 failure (rolled back), 2 usage.
 set -euo pipefail
@@ -63,10 +70,33 @@ REPO_DIR=${APPHOST_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}
 DRY_RUN=0
 FORCE=0
 
+# >>> deployer services (maintained by the deployer; the 'deployer' update component) >>>
+DEPLOYER_SERVICES=(docker-guard deployer)
+# <<< deployer services <<<
+
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
-log() { printf '%s auto-update: %s\n' "$(ts)" "$*"; }
-warn() { printf '%s auto-update: WARNING: %s\n' "$(ts)" "$*" >&2; }
-err() { printf '%s auto-update: ERROR: %s\n' "$(ts)" "$*" >&2; }
+# Every message is redacted (values of the secret keys of the env file, URL passwords) before it
+# reaches the journal or the log tail published to the console.
+SECRET_VALUES=()
+redact() {
+  local s=$1 v
+  for v in "${SECRET_VALUES[@]}"; do s=${s//"$v"/***}; done
+  sed -E 's#(://[^:/@ ]*:)[^@/ ]+@#\1***@#g; s#((password|passwd|secret|token)[=:] *)[^ ,;]+#\1***#Ig' <<<"$s"
+}
+# redact_stream: redact every line of stdin (child script output kept in the log tail)
+redact_stream() {
+  local l
+  while IFS= read -r l || [[ -n $l ]]; do redact "$l"; done
+}
+emit() {
+  local line
+  line=$(redact "$*")
+  if [[ -n ${LOG_FILE:-} ]]; then printf '%s\n' "$line" >>"$LOG_FILE" 2>/dev/null || true; fi
+  printf '%s\n' "$line"
+}
+log() { emit "$(ts) auto-update: $*"; }
+warn() { emit "$(ts) auto-update: WARNING: $*" >&2; }
+err() { emit "$(ts) auto-update: ERROR: $*" >&2; }
 die() {
   err "$*"
   exit 1
@@ -91,8 +121,18 @@ load_env_file() {
     val=${BASH_REMATCH[3]}
     case $key in
       APP_IMAGE | UPDATE_SOURCE | UPDATE_HEALTH_TIMEOUT | UPDATE_GIT_BRANCH | UPDATE_GIT_REMOTE | \
-        UPDATE_PULL_REPO | UPDATE_STATE_DIR | UPDATE_SETTLE_SECONDS | UPDATE_SKIP_PULL) ;;
-      *) continue ;;
+        UPDATE_PULL_REPO | UPDATE_STATE_DIR | UPDATE_SETTLE_SECONDS | UPDATE_SKIP_PULL | \
+        UPDATE_VERIFY_SIGNATURE | UPDATE_SIGNATURE_BRANCH | UPDATE_SIGNATURE_REPO | UPDATE_PLATFORM | \
+        UPDATE_REGISTRY_MIRROR | UPDATE_BUILD_CA_FILE | UPDATE_PRUNE | UPDATE_PUBLISH_STATUS | COSIGN_BIN) ;;
+      *)
+        # Remember secret values (never printed), only to redact them from logs.
+        if [[ $key =~ (PASSWORD|PASS|SECRET|TOKEN|KEYS)$ ]]; then
+          val=${val#\"}
+          val=${val%\"}
+          [[ ${#val} -ge 6 ]] && SECRET_VALUES+=("$val")
+        fi
+        continue
+        ;;
     esac
     [[ -n ${!key+x} ]] && continue
     # Strip matching surrounding quotes, or an unquoted trailing comment.
@@ -167,20 +207,26 @@ wait_healthy() {
 
 show_logs() { dc logs --no-color --tail 30 "$1" 2>&1 | sed 's/^/    | /' >&2 || true; }
 
-# The proxy must reach the new container by name (Docker DNS updated) and get 200 on /healthz;
-# then give Caddy's 1s active health check time to put it back in rotation.
+# Every proxy must reach the new container by name (Docker DNS updated) and get 200 on
+# /healthz; then give Caddy's 1s active health check time to put it back in rotation.
 settle_behind_proxy() {
-  local svc=$1 i
-  [[ -n $(container_of proxy) ]] || return 0
-  for i in $(seq 1 15); do
-    if dc exec -T proxy wget -q -O /dev/null -T 3 "http://$svc:3000/healthz" 2>/dev/null; then
-      sleep "$SETTLE"
-      return 0
+  local svc=$1 p i ok
+  for p in proxy proxy-2; do
+    [[ -n $(container_of "$p") ]] || continue
+    ok=0
+    for i in $(seq 1 15); do
+      if dc exec -T "$p" wget -q -O /dev/null -T 3 "http://$svc:3000/healthz" 2>/dev/null; then
+        ok=1
+        break
+      fi
+      sleep 1
+    done
+    if ((!ok)); then
+      err "$p cannot reach $svc:3000/healthz"
+      return 1
     fi
-    sleep 1
   done
-  err "the proxy cannot reach $svc:3000/healthz"
-  return 1
+  sleep "$SETTLE"
 }
 
 run_budget() {
@@ -195,19 +241,6 @@ run_budget() {
     return 1
   fi
 }
-
-# --- AppHarbor deployer (owned by the deployer; keep this block minimal) -------------------
-# Services of the platform component "deployer" (a platform_update job may list it in
-# `components`). They are rolled like the worker: recreate, then wait for the healthcheck.
-# docker-guard first: the deployer only talks to Docker through it.
-DEPLOYER_SERVICES=(docker-guard deployer)
-
-# Graceful reload of the proxy configuration (Caddy admin API on its UNIX socket). The deployer
-# reloads the same way after each deploy (it rewrites the generated apps file first).
-caddy_reload() {
-  dc exec -T proxy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
-}
-# --- end AppHarbor deployer ------------------------------------------------------------------
 
 recreate() {
   log "recreating $1"
@@ -245,7 +278,9 @@ restore_tag() {
 rollback() {
   local failed=$1 svc
   err "rollout of $(short "$NEW_ID") failed at $failed: rolling back to $(short "$OLD_ID")"
+  set_state rolling_back
   if [[ -z $OLD_REF ]]; then
+    result_add "$(comp_of_service "$failed")" failed "no rollback point: manual action needed"
     [[ $NEW_ID != "$OLD_ID" ]] && mark_bad "$NEW_ID" "failed-at=$failed"
     die "no rollback point (the previous image has no tag): fix the services by hand"
   fi
@@ -265,6 +300,7 @@ rollback() {
   else
     err "the image did not change (configuration change only): fix docker-compose.yml/.env and re-run"
   fi
+  result_add "$(comp_of_service "$failed")" failed-rolled-back "image $(short "$NEW_ID") failed at $failed, previous image restored"
   exit 1
 }
 
@@ -346,11 +382,497 @@ fetch_sources() {
 }
 
 # ---------------------------------------------------------------------------------------------
+# Caddy: graceful config reload of every proxy instance. Each instance's admin API listens on its
+# own UNIX socket (CADDY_ADMIN_SOCKET in its environment, see docker/caddy/Caddyfile); the same
+# sockets are used by the deployer after each deploy.
+# ---------------------------------------------------------------------------------------------
+caddy_reload() {
+  local svc rc=0
+  for svc in proxy proxy-2; do
+    [[ -n $(container_of "$svc") ]] || continue
+    # shellcheck disable=SC2016 # expanded inside the container
+    dc exec -T "$svc" sh -c 'exec caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile --address "unix/${CADDY_ADMIN_SOCKET:-/run/caddy-admin/admin.sock}"' || rc=1
+  done
+  return $rc
+}
+
+# ---------------------------------------------------------------------------------------------
+# Keyless signature of the app image (cosign / Sigstore): only images signed by the CI workflow
+# of the default branch are deployed.
+# ---------------------------------------------------------------------------------------------
+verify_signature() {
+  local ref=$1 cosign identity out
+  [[ $VERIFY_SIG == 1 ]] || {
+    warn "UPDATE_VERIFY_SIGNATURE=0: deploying $ref WITHOUT signature verification"
+    return 0
+  }
+  cosign=${COSIGN_BIN:-cosign}
+  if ! command -v "$cosign" >/dev/null; then
+    err "cosign is not installed (scripts/install-autoupdate.sh installs it); refusing to deploy an unverified image"
+    return 1
+  fi
+  identity="https://github.com/${UPDATE_SIGNATURE_REPO:-flocom/AppHarbor}/.github/workflows/ci.yml@refs/heads/${UPDATE_SIGNATURE_BRANCH:-main}"
+  log "verifying the signature of $ref (identity $identity)"
+  if out=$(timeout 180 "$cosign" verify --certificate-identity "$identity" \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com "$ref" 2>&1 >/dev/null) ||
+    out=$(timeout 180 "$cosign" verify --new-bundle-format=false --certificate-identity "$identity" \
+      --certificate-oidc-issuer https://token.actions.githubusercontent.com "$ref" 2>&1 >/dev/null); then
+    log "signature OK"
+    return 0
+  fi
+  err "signature verification FAILED for $ref: $(tail -n 2 <<<"$out" | tr '\n' ' ' | cut -c1-300)"
+  # 2 = definitive (unsigned / signed by someone else): the image is marked bad.
+  # 1 = could not verify (network, Rekor/Fulcio/TUF unreachable): refused this time, retried later.
+  if grep -qiE 'no signatures found|no matching signatures|none of the expected identities|expected .* got|certificate identity' <<<"$out"; then
+    return 2
+  fi
+  return 1
+}
+
+comp_of_service() {
+  case $1 in
+    app-host-* | budget) echo app-host ;;
+    proxy | proxy-2) echo proxy ;;
+    docker-guard) echo deployer ;;
+    *) echo "$1" ;;
+  esac
+}
+
+# Control-plane services (deployer, docker-guard, console) that are not healthy BEFORE the run:
+# their failure says nothing about the new image, so they must not roll back the tier.
+is_control_plane() { case $1 in deployer | docker-guard | console) return 0 ;; *) return 1 ;; esac; }
+already_unhealthy() {
+  local cid=$1 h
+  [[ -n $cid ]] || return 1
+  h=$(docker inspect -f '{{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid" 2>/dev/null)
+  case $h in running/healthy | running/none | running/starting) return 1 ;; *) return 0 ;; esac
+}
+
+# Old single-node layout (services `postgres` + `redis`)? Then the stack must be migrated first.
+legacy_layout() {
+  [[ -n $(dc ps -a -q postgres 2>/dev/null) && -z $(dc ps -a -q pg-1 2>/dev/null) ]]
+}
+
+# ---------------------------------------------------------------------------------------------
+# App tier: app-host-blue/green, worker (+ deployer/console when they use APP_IMAGE).
+# Runs in a subshell (rollback/die exit it); results go to RESULTS_FILE.
+# ---------------------------------------------------------------------------------------------
+app_update() {
+  local check_only=$1
+  shift
+  local want=("$@") svc cid comp
+
+  local blue_cid
+  blue_cid=$(container_of app-host-blue)
+  if [[ -z $blue_cid ]]; then
+    warn "app-host-blue does not exist: the stack is not deployed. Start it once with: docker compose up -d --remove-orphans"
+    result_add app-host not-deployed ""
+    return 0
+  fi
+
+  if [[ $check_only == 1 ]]; then
+    local c
+    for c in app-host worker deployer console; do
+      printf '%s\n' "${want[@]}" | grep -q "^${APP_SERVICES[$c]%% *}$" || continue
+      set_step "$c: checking for a new image"
+      check_app "$c"
+      case $? in
+        0)
+          publish_component "$c"
+          if [[ ${CHK_AVAIL[$c]} == 1 ]]; then result_add "$c" update-available "$(short "${CHK_CUR_DIGEST[$c]}") -> $(short "${CHK_NEW_DIGEST[$c]}")"; else result_add "$c" up-to-date ""; fi
+          ;;
+        2) result_add "$c" not-deployed "" ;;
+        *)
+          publish_component "$c" 0
+          result_add "$c" check-failed "${CHK_NOTE[$c]}"
+          ;;
+      esac
+    done
+    return 0
+  fi
+
+  OLD_ID=$(image_of_container "$blue_cid")
+  # Keep a name on the running image before the pull/build moves APP_IMAGE: with the containerd
+  # image store an image that loses its last tag can no longer be referenced (nor rolled back to).
+  REPO=$(image_repo "$APP_IMAGE")
+  OLD_REF=$REPO:current
+  if [[ $(image_id "$OLD_REF") != "$OLD_ID" ]]; then
+    if [[ $(image_id "$APP_IMAGE") == "$OLD_ID" ]]; then
+      [[ $DRY_RUN == 1 ]] || docker tag "$APP_IMAGE" "$OLD_REF"
+    else
+      warn "the running image $(short "$OLD_ID") has no tag (pulled/built by hand?): a failed rollout could not be rolled back"
+      OLD_REF=
+    fi
+  fi
+
+  set_step "app: fetching $APP_IMAGE"
+  fetch_sources
+
+  NEW_ID=$(image_id "$APP_IMAGE")
+  [[ -n $NEW_ID ]] || die "image $APP_IMAGE not found locally after the update step"
+
+  # Never leave the local tag pointing at an image that is not running when we stop early.
+  if [[ $DRY_RUN == 1 ]]; then
+    trap 'restore_tag || true' EXIT
+  fi
+
+  if [[ $NEW_ID != "$OLD_ID" ]] && is_bad "$NEW_ID" && [[ $FORCE == 0 ]]; then
+    log "image $(short "$NEW_ID") is marked bad (failed rollout earlier); staying on $(short "$OLD_ID")"
+    restore_tag
+    result_add app-host skipped-bad "$(short "$NEW_ID") failed before"
+    return 0
+  fi
+
+  if [[ $NEW_ID != "$OLD_ID" && $SOURCE == registry ]]; then
+    set_step "app: verifying the signature of $(short "$NEW_ID")"
+    local sig_rc=0
+    verify_signature "$REPO@$NEW_ID" || sig_rc=$?
+    if ((sig_rc != 0)); then
+      if ((sig_rc == 2)) && [[ $DRY_RUN != 1 ]]; then mark_bad "$NEW_ID" "signature-verification-failed"; fi
+      restore_tag
+      result_add app-host failed "signature verification failed: image $(short "$NEW_ID") refused"
+      return 1
+    fi
+  elif [[ $NEW_ID != "$OLD_ID" ]]; then
+    log "UPDATE_SOURCE=$SOURCE: image built locally from the checkout, no registry signature to verify"
+  fi
+
+  # What changed?
+  local todo=() besteffort=() proxy_recreate=0 caddy_reload_needed=0 budget_rerun=0 reasons=()
+  for svc in "${want[@]}"; do
+    cid=$(container_of "$svc")
+    if is_control_plane "$svc" && already_unhealthy "$cid"; then
+      besteffort+=("$svc")
+      reasons+=("$svc already unhealthy (updated last, no rollback)")
+    elif [[ $FORCE == 1 ]]; then
+      todo+=("$svc")
+    elif [[ -z $cid ]]; then
+      todo+=("$svc")
+      reasons+=("$svc missing")
+    elif [[ $(image_of_container "$cid") != "$NEW_ID" ]]; then
+      todo+=("$svc")
+      reasons+=("$svc image $(short "$(image_of_container "$cid")") -> $(short "$NEW_ID")")
+    elif [[ $(running_hash "$cid") != "$(desired_hash "$svc")" ]]; then
+      todo+=("$svc")
+      reasons+=("$svc configuration changed")
+    fi
+  done
+  cid=$(container_of budget)
+  if [[ $FORCE == 1 || -z $cid || $(image_of_container "$cid") != "$NEW_ID" || $(running_hash "$cid") != "$(desired_hash budget)" ]]; then
+    budget_rerun=1
+  fi
+  for svc in proxy proxy-2; do
+    cid=$(container_of "$svc")
+    if [[ -n $cid && $(running_hash "$cid") != "$(desired_hash "$svc")" ]]; then
+      proxy_recreate=1
+      reasons+=("$svc definition changed")
+    fi
+  done
+  local caddy_sha
+  caddy_sha=$(file_sha "$CADDYFILE")
+  if [[ ! -f $CADDY_SHA_FILE ]]; then
+    # First run: the running proxy was started from the current file.
+    [[ $DRY_RUN == 1 ]] || printf '%s\n' "$caddy_sha" >"$CADDY_SHA_FILE"
+  elif [[ $(cat "$CADDY_SHA_FILE") != "$caddy_sha" && $proxy_recreate == 0 ]]; then
+    caddy_reload_needed=1
+    reasons+=("Caddyfile changed")
+  fi
+
+  if [[ ${#todo[@]} -eq 0 && ${#besteffort[@]} -eq 0 && $proxy_recreate == 0 && $caddy_reload_needed == 0 ]]; then
+    log "app tier up to date ($(short "$NEW_ID"))"
+    for svc in "${want[@]}"; do comp=$(comp_of_service "$svc"); grep -q "^$comp	" "$RESULTS_FILE" 2>/dev/null || result_add "$comp" up-to-date "$(short "$NEW_ID")"; done
+    return 0
+  fi
+  [[ $FORCE == 1 ]] && reasons+=("--force")
+  log "update needed: ${reasons[*]}"
+  log "plan: budget=$budget_rerun services=[${todo[*]}] best-effort=[${besteffort[*]}] proxy_recreate=$proxy_recreate caddy_reload=$caddy_reload_needed"
+  if [[ $DRY_RUN == 1 ]]; then
+    log "[dry-run] stopping here"
+    for svc in "${todo[@]}" "${besteffort[@]}"; do result_add "$(comp_of_service "$svc")" update-available "dry run"; done
+    return 0
+  fi
+  set_state updating
+
+  # Rollback point.
+  if [[ -z $OLD_REF && $NEW_ID != "$OLD_ID" && $FORCE == 0 ]]; then
+    result_add app-host failed "no rollback point (running image untagged); re-run with --force to accept"
+    die "refusing to roll out $(short "$NEW_ID") without a rollback point; re-run with --force to accept"
+  fi
+  local rollback_ref=$REPO:rollback
+  if [[ -n $OLD_REF && $NEW_ID != "$OLD_ID" ]]; then
+    docker tag "$OLD_REF" "$rollback_ref"
+    log "previous image $(short "$OLD_ID") tagged $rollback_ref"
+  fi
+
+  if [[ $budget_rerun == 1 ]] && ! run_budget; then
+    err "the budget container failed on the new image"
+    rollback budget
+  fi
+
+  # Proxies first: they must already route correctly (health probe, retries) while the colours
+  # roll. Recreated one at a time (the other one keeps serving cloudflared).
+  if [[ $proxy_recreate == 1 ]]; then
+    for svc in proxy proxy-2; do
+      [[ -n $(container_of "$svc") ]] || continue
+      set_step "proxy: recreating $svc (definition changed)"
+      recreate "$svc"
+      wait_healthy "$svc" 60 || die "$svc is not healthy after recreation: docker compose logs $svc"
+      reattach_app_networks "$svc" || warn "$svc: re-attaching the app networks failed (the deployer retries within 15 s)"
+      sleep "$SETTLE"
+    done
+  elif [[ $caddy_reload_needed == 1 ]]; then
+    log "Caddyfile changed: graceful reload"
+    if ! caddy_reload; then
+      die "caddy reload failed (invalid Caddyfile?); the proxy keeps running the previous config"
+    fi
+  fi
+
+  local done_list=()
+  for svc in "${todo[@]}"; do
+    set_step "app: rolling $svc onto $(short "$NEW_ID")"
+    if ! update_service "$svc"; then
+      # Roll back the failed one first, then the ones already updated (most recent first).
+      local rev=() i
+      for ((i = ${#done_list[@]} - 1; i >= 0; i--)); do rev+=("${done_list[i]}"); done
+      rollback "$svc" "${rev[@]}"
+    fi
+    done_list+=("$svc")
+  done
+
+  # Services that were already unhealthy: recreate them on the new image, report, never roll back.
+  for svc in "${besteffort[@]}"; do
+    set_step "app: recreating $svc (was unhealthy before the update)"
+    if recreate "$svc" && wait_healthy "$svc" "$HEALTH_TIMEOUT"; then
+      done_list+=("$svc")
+    else
+      show_logs "$svc"
+      result_add "$(comp_of_service "$svc")" failed "$svc was unhealthy before the update and still is (configuration?): docker compose logs $svc"
+    fi
+  done
+
+  printf '%s\n' "$caddy_sha" >"$CADDY_SHA_FILE"
+  printf '%s %s\n' "$NEW_ID" "$(ts)" >"$STATE_DIR/deployed"
+  docker tag "$APP_IMAGE" "$REPO:current"
+  for svc in "${want[@]}"; do
+    comp=$(comp_of_service "$svc")
+    grep -q "^$comp	" "$RESULTS_FILE" 2>/dev/null && continue
+    if printf '%s\n' "${done_list[@]}" | grep -qx "$svc"; then
+      result_add "$comp" updated "$(short "$OLD_ID") -> $(short "$NEW_ID")"
+    else
+      result_add "$comp" up-to-date "$(short "$NEW_ID")"
+    fi
+  done
+  log "app tier updated: running $(short "$NEW_ID") (rollback image: $rollback_ref)"
+}
+
+# ---------------------------------------------------------------------------------------------
+# One run: app tier then platform components, with progress published to platform_status.
+# run_all CHECK_ONLY COMPONENT...
+# ---------------------------------------------------------------------------------------------
+run_all() {
+  local check_only=$1 comp svc app_svcs=() own_svcs=() plat=() rc=0
+  shift
+  for comp in "$@"; do
+    if [[ -n ${APP_SERVICES[$comp]:-} ]]; then
+      for svc in ${APP_SERVICES[$comp]}; do
+        service_exists "$svc" || continue
+        # deployer/console services built from APP_IMAGE roll with the app tier; the others
+        # (own image, e.g. docker-guard) are pulled and recreated on their own.
+        if [[ $comp == deployer || $comp == console ]] && [[ $(svc_config "$svc" image) != "$APP_IMAGE" ]]; then
+          own_svcs+=("$comp:$svc")
+          continue
+        fi
+        app_svcs+=("$svc")
+      done
+      local any=0
+      for svc in ${APP_SERVICES[$comp]}; do service_exists "$svc" && any=1; done
+      ((any)) || result_add "$comp" not-deployed ""
+    elif [[ -n ${COMP_SERVICES[$comp]:-} ]]; then
+      plat+=("$comp")
+    fi
+  done
+
+  UPD_STARTED=$(ts) UPD_FINISHED='' UPD_STATE=checking
+  updater_publish
+  heartbeat_start
+
+  if ((${#app_svcs[@]})); then
+    (app_update "$check_only" "${app_svcs[@]}") || rc=1
+  fi
+  if ((${#own_svcs[@]})); then
+    own_image_update "$check_only" "${own_svcs[@]}" || rc=1
+  fi
+  if ((${#plat[@]})) && [[ ${UPDATE_PLATFORM:-1} == 1 ]]; then
+    if [[ $DRY_RUN == 1 ]]; then check_only=1; fi
+    platform_run "$check_only" "${plat[@]}" || rc=1
+  fi
+  # Refresh what the console shows for the app tier after an update.
+  if [[ $check_only != 1 ]]; then
+    for comp in app-host worker; do
+      printf '%s\n' "$@" | grep -qx "$comp" || continue
+      check_app "$comp" >/dev/null 2>&1 && publish_component "$comp"
+    done
+  fi
+
+  heartbeat_stop
+  results_failed && rc=1
+  UPD_LAST_RESULT=$(results_json)
+  UPD_FINISHED=$(ts)
+  UPD_STEP=$([[ $rc == 0 ]] && echo "finished" || echo "finished with failures")
+  UPD_STATE=${FINAL_STATE:-idle}
+  updater_publish
+  if [[ $check_only != 1 && ${UPDATE_PRUNE:-1} == 1 ]] && grep -q $'\tupdated\t' "$RESULTS_FILE" 2>/dev/null; then
+    docker image prune -f >/dev/null 2>&1 || true
+  fi
+  return $rc
+}
+
+# ---------------------------------------------------------------------------------------------
+# Host job runner: platform_jobs rows with kind platform_* (enqueued by the console) are claimed
+# with FOR UPDATE SKIP LOCKED and executed here. Secrets never travel through jobs or argv.
+# ---------------------------------------------------------------------------------------------
+claim_job() {
+  psql_leader <<'SQL'
+SET log_statement = 'none';
+UPDATE platform_jobs j SET status = 'running', started_at = now()
+ WHERE j.id = (SELECT id FROM platform_jobs
+                WHERE status = 'queued' AND kind LIKE 'platform\_%'
+                ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)
+RETURNING j.id, j.kind,
+  coalesce(j.payload->>'check_only', '') = 'true',
+  coalesce(j.payload->>'override_pause', '') = 'true',
+  coalesce((SELECT string_agg(c, ',') FROM jsonb_array_elements_text(
+      CASE WHEN jsonb_typeof(j.payload->'components') = 'array' THEN j.payload->'components' ELSE '[]'::jsonb END) c
+     WHERE c ~ '^[a-z][a-z-]{0,19}$'), ''),
+  coalesce(CASE WHEN j.payload->>'target_major' ~ '^[0-9]{2}$' THEN j.payload->>'target_major' END, ''),
+  -- malformed "components": refuse the job rather than silently widening it to "everything"
+  CASE WHEN coalesce(jsonb_typeof(j.payload->'components'), 'null') NOT IN ('array', 'null') THEN 'not-an-array'
+       WHEN jsonb_typeof(j.payload->'components') = 'array' AND jsonb_array_length(j.payload->'components') = 0 THEN 'empty'
+       WHEN EXISTS (SELECT 1 FROM jsonb_array_elements(j.payload->'components') e
+                     WHERE jsonb_typeof(j.payload->'components') = 'array'
+                       AND (jsonb_typeof(e) <> 'string' OR e #>> '{}' !~ '^[a-z][a-z-]{0,19}$')) THEN 'invalid-name'
+       ELSE '' END;
+SQL
+}
+
+finish_job() {
+  local id=$1 status=$2 json=$3 t i
+  t=$(dq_tag)
+  for i in $(seq 1 20); do
+    psql_leader >/dev/null <<SQL && return 0
+SET log_statement = 'none';
+UPDATE platform_jobs SET status = '$status', finished_at = now(), result = \$$t\$$json\$$t\$::jsonb WHERE id = $id;
+SQL
+    sleep 3
+  done
+  err "could not record the result of job $id"
+  return 1
+}
+
+# Jobs left 'running' while nobody holds the lock were interrupted (host reboot, killed run).
+fail_orphaned_jobs() {
+  psql_leader >/dev/null <<'SQL' || true
+UPDATE platform_jobs SET status = 'failed', finished_at = now(),
+       result = '{"error":"interrupted (the updater stopped while running this job)"}'::jsonb
+ WHERE status = 'running' AND kind LIKE 'platform\_%';
+SQL
+}
+
+run_job() {
+  local id=$1 kind=$2 check_only=$3 override=$4 comps_csv=$5 target=$6 bad=${7:-} comps=() c status rc=0 json
+  [[ $id =~ ^[0-9]+$ ]] || return 1
+  : >"$RESULTS_FILE"
+  : >"$LOG_FILE"
+  UPD_JOB=$id
+  log "job $id: $kind check_only=$check_only components=${comps_csv:-all}"
+  case $kind in
+    platform_update)
+      if [[ -n $bad ]]; then
+        log "job $id refused: malformed components ($bad)"
+        finish_job "$id" failed "{\"error\":$(json_str "payload.components must be a non-empty array of: ${ALL_COMPONENTS[*]} ($bad)")}"
+        return 1
+      fi
+      if [[ -n $comps_csv ]]; then
+        IFS=',' read -r -a comps <<<"$comps_csv"
+        for c in "${comps[@]}"; do
+          if ! printf '%s\n' "${ALL_COMPONENTS[@]}" | grep -qx "$c"; then
+            finish_job "$id" failed "{\"error\":$(json_str "unknown component: $c")}"
+            return 1
+          fi
+        done
+      else
+        comps=("${ALL_COMPONENTS[@]}")
+      fi
+      if [[ $check_only != t && -e $STATE_DIR/paused && $override != t ]]; then
+        log "job $id refused: updates are paused"
+        finish_job "$id" failed '{"error":"updates are paused on the host (remove the pause or set override_pause: true)","paused":true}'
+        return 1
+      fi
+      [[ $check_only == t ]] && check_only=1 || check_only=0
+      run_all "$check_only" "${comps[@]}" || rc=1
+      json="{\"check_only\":$(json_bool "$check_only"),\"components\":$(results_json)}"
+      ;;
+    platform_backup)
+      UPD_STARTED=$(ts) UPD_STATE=updating
+      set_step "backup: running"
+      updater_publish
+      heartbeat_start
+      APPHOST_LOCK_HELD=1 "$SCRIPT_DIR/pg-backup.sh" backup > >(redact_stream >>"$LOG_FILE") 2>&1 || rc=1
+      heartbeat_stop
+      json="{\"backup\":$(json_str "$(tail -n 5 "$LOG_FILE" | tr '\n' ' ')")}"
+      ;;
+    platform_pg_major_upgrade)
+      if [[ -z $target ]]; then
+        finish_job "$id" failed '{"error":"payload.target_major (e.g. \"17\") is required"}'
+        return 1
+      fi
+      UPD_STARTED=$(ts) UPD_STATE=updating
+      set_step "postgres: major upgrade to $target"
+      updater_publish
+      heartbeat_start
+      APPHOST_LOCK_HELD=1 "$SCRIPT_DIR/pg-major-upgrade.sh" --to "$target" --yes > >(redact_stream >>"$LOG_FILE") 2>&1 || rc=1
+      heartbeat_stop
+      json="{\"target_major\":$(json_str "$target"),\"log\":$(json_str "$(tail -n 8 "$LOG_FILE" | tr '\n' ' ')")}"
+      ;;
+    *)
+      finish_job "$id" failed '{"error":"unknown job kind"}'
+      return 1
+      ;;
+  esac
+  status='done'
+  ((rc == 0)) || status=failed
+  UPD_STATE=idle UPD_FINISHED=$(ts) UPD_LAST_RESULT=$json
+  updater_publish
+  finish_job "$id" "$status" "$json"
+  UPD_JOB=null
+  return $rc
+}
+
+run_jobs() {
+  local row id kind check_only override comps target bad n=0
+  fail_orphaned_jobs
+  while ((n < 10)); do
+    row=$(claim_job) || return 0
+    [[ -n $row ]] || return 0
+    IFS='|' read -r id kind check_only override comps target bad <<<"$row"
+    run_job "$id" "$kind" "$check_only" "$override" "$comps" "$target" "$bad" || true
+    n=$((n + 1))
+  done
+}
+
+# ---------------------------------------------------------------------------------------------
 main() {
+  local mode=timer check_only=0 comps_csv=''
   while [[ $# -gt 0 ]]; do
     case $1 in
       --dry-run | -n) DRY_RUN=1 ;;
       --force | -f) FORCE=1 ;;
+      --jobs) mode='jobs' ;;
+      --check-only) check_only=1 ;;
+      --components)
+        comps_csv=${2:-}
+        shift
+        ;;
       -h | --help) usage 0 ;;
       *)
         err "unknown argument: $1"
@@ -370,6 +892,7 @@ main() {
   PULL_REPO=${UPDATE_PULL_REPO:-1}
   SKIP_PULL=${UPDATE_SKIP_PULL:-0}
   SETTLE=${UPDATE_SETTLE_SECONDS:-5}
+  VERIFY_SIG=${UPDATE_VERIFY_SIGNATURE:-1}
   STATE_DIR=${UPDATE_STATE_DIR:-$REPO_DIR/.update-state}
   BAD_FILE=$STATE_DIR/bad-images
   CADDY_SHA_FILE=$STATE_DIR/caddyfile.sha256
@@ -381,151 +904,54 @@ main() {
   docker compose version >/dev/null 2>&1 || die "the docker compose plugin is missing"
 
   mkdir -p "$STATE_DIR"
+  chmod 0700 "$STATE_DIR" 2>/dev/null || true
+  # One lock for the timer run and the job poller: they never overlap.
   exec 9>"$STATE_DIR/lock"
   if ! flock -n 9; then
-    log "another update is already running; nothing to do"
+    [[ $mode == jobs ]] || log "another update is already running; nothing to do"
     exit 0
   fi
+  # Restores and major upgrades hold this lock while they flag the database as in maintenance:
+  # a flag found now is left over from a killed run.
+  rm -f "$STATE_DIR/db-maintenance"
+  LOG_FILE=$STATE_DIR/last-run.log
+  RESULTS_FILE=$STATE_DIR/last-run.results
+  : >"$RESULTS_FILE"
+
+  # shellcheck source=lib/platform.sh
+  source "$SCRIPT_DIR/lib/platform.sh"
+  APP_SERVICES[deployer]="${DEPLOYER_SERVICES[*]}"
+
+  if legacy_layout; then
+    [[ $mode == jobs ]] && exit 0
+    warn "this stack still runs the single-node layout (service 'postgres'): run scripts/migrate-to-ha.sh once; no update until then"
+    exit 0
+  fi
+
+  if [[ $mode == jobs ]]; then
+    # Nothing to do (and nothing logged) when no job is queued: this runs every 15 seconds.
+    run_jobs
+    exit 0
+  fi
+
+  : >"$LOG_FILE"
+  local comps=()
+  if [[ -n $comps_csv ]]; then IFS=',' read -r -a comps <<<"$comps_csv"; else comps=("${ALL_COMPONENTS[@]}"); fi
   if [[ -e $STATE_DIR/paused && $FORCE == 0 ]]; then
-    log "updates are paused ($STATE_DIR/paused exists); remove it to resume"
-    exit 0
+    log "updates are paused ($STATE_DIR/paused exists): only checking for new versions"
+    check_only=1
+    FINAL_STATE=paused
   fi
-
   [[ $DRY_RUN == 1 ]] && log "dry run: nothing that runs will be changed"
-  log "checking for updates (source=$SOURCE image=$APP_IMAGE)"
-
-  local blue_cid
-  blue_cid=$(container_of app-host-blue)
-  if [[ -z $blue_cid ]]; then
-    warn "app-host-blue does not exist: the stack is not deployed. Start it once with: docker compose up -d --remove-orphans"
-    exit 0
-  fi
-  OLD_ID=$(image_of_container "$blue_cid")
-
-  # Keep a name on the running image before the pull/build moves APP_IMAGE: with the containerd
-  # image store an image that loses its last tag can no longer be referenced (nor rolled back to).
-  REPO=$(image_repo "$APP_IMAGE")
-  OLD_REF=$REPO:current
-  if [[ $(image_id "$OLD_REF") != "$OLD_ID" ]]; then
-    if [[ $(image_id "$APP_IMAGE") == "$OLD_ID" ]]; then
-      [[ $DRY_RUN == 1 ]] || docker tag "$APP_IMAGE" "$OLD_REF"
-    else
-      warn "the running image $(short "$OLD_ID") has no tag (pulled/built by hand?): a failed rollout could not be rolled back"
-      OLD_REF=
-    fi
-  fi
-
-  fetch_sources
-
-  NEW_ID=$(image_id "$APP_IMAGE")
-  [[ -n $NEW_ID ]] || die "image $APP_IMAGE not found locally after the update step"
-
-  # Never leave the local tag pointing at an image that is not running when we stop early.
-  if [[ $DRY_RUN == 1 ]]; then
-    trap 'restore_tag || true' EXIT
-  fi
-
-  if [[ $NEW_ID != "$OLD_ID" ]] && is_bad "$NEW_ID" && [[ $FORCE == 0 ]]; then
-    log "image $(short "$NEW_ID") is marked bad (failed rollout earlier); staying on $(short "$OLD_ID")"
-    restore_tag
-    exit 0
-  fi
-
-  # What changed?
-  local svc cid todo=() proxy_recreate=0 caddy_reload=0 budget_rerun=0 reasons=()
-  for svc in app-host-blue app-host-green worker "${DEPLOYER_SERVICES[@]}"; do # deployer: see DEPLOYER_SERVICES
-    cid=$(container_of "$svc")
-    if [[ $FORCE == 1 ]]; then
-      todo+=("$svc")
-    elif [[ -z $cid ]]; then
-      todo+=("$svc")
-      reasons+=("$svc missing")
-    elif [[ $(image_of_container "$cid") != "$NEW_ID" ]]; then
-      todo+=("$svc")
-      reasons+=("$svc image $(short "$(image_of_container "$cid")") -> $(short "$NEW_ID")")
-    elif [[ $(running_hash "$cid") != "$(desired_hash "$svc")" ]]; then
-      todo+=("$svc")
-      reasons+=("$svc configuration changed")
-    fi
-  done
-  cid=$(container_of budget)
-  if [[ $FORCE == 1 || -z $cid || $(image_of_container "$cid") != "$NEW_ID" || $(running_hash "$cid") != "$(desired_hash budget)" ]]; then
-    budget_rerun=1
-  fi
-  cid=$(container_of proxy)
-  if [[ -n $cid && $(running_hash "$cid") != "$(desired_hash proxy)" ]]; then
-    proxy_recreate=1
-    reasons+=("proxy definition changed")
-  fi
-  local caddy_sha
-  caddy_sha=$(file_sha "$CADDYFILE")
-  if [[ ! -f $CADDY_SHA_FILE ]]; then
-    # First run: the running proxy was started from the current file.
-    [[ $DRY_RUN == 1 ]] || printf '%s\n' "$caddy_sha" >"$CADDY_SHA_FILE"
-  elif [[ $(cat "$CADDY_SHA_FILE") != "$caddy_sha" && $proxy_recreate == 0 ]]; then
-    caddy_reload=1
-    reasons+=("Caddyfile changed")
-  fi
-
-  if [[ ${#todo[@]} -eq 0 && $proxy_recreate == 0 && $caddy_reload == 0 ]]; then
-    log "up to date ($(short "$NEW_ID"))"
-    exit 0
-  fi
-  [[ $FORCE == 1 ]] && reasons+=("--force")
-  log "update needed: ${reasons[*]}"
-  log "plan: budget=$budget_rerun services=[${todo[*]}] proxy_recreate=$proxy_recreate caddy_reload=$caddy_reload"
-  if [[ $DRY_RUN == 1 ]]; then
-    log "[dry-run] stopping here"
-    exit 0
-  fi
-
-  # Rollback point.
-  if [[ -z $OLD_REF && $NEW_ID != "$OLD_ID" && $FORCE == 0 ]]; then
-    die "refusing to roll out $(short "$NEW_ID") without a rollback point; re-run with --force to accept"
-  fi
-  local rollback_ref=$REPO:rollback
-  if [[ -n $OLD_REF && $NEW_ID != "$OLD_ID" ]]; then
-    docker tag "$OLD_REF" "$rollback_ref"
-    log "previous image $(short "$OLD_ID") tagged $rollback_ref"
-  fi
-
-  if [[ $budget_rerun == 1 ]] && ! run_budget; then
-    err "the budget container failed on the new image"
-    rollback budget
-  fi
-
-  # Proxy first: it must already route correctly (health probe, retries) while the colours roll.
-  if [[ $proxy_recreate == 1 ]]; then
-    warn "the proxy definition in docker-compose.yml changed: recreating the proxy (sub-second gap for new connections)"
-    recreate proxy
-    wait_healthy proxy 60 || die "proxy is not healthy after recreation: docker compose logs proxy"
-  elif [[ $caddy_reload == 1 ]]; then
-    log "Caddyfile changed: graceful reload"
-    if ! caddy_reload; then
-      die "caddy reload failed (invalid Caddyfile?); the proxy keeps running the previous config"
-    fi
-  fi
-
-  local done_list=()
-  for svc in "${todo[@]}"; do
-    if ! update_service "$svc"; then
-      # Roll back the failed one first, then the ones already updated (most recent first).
-      local rev=() i
-      for ((i = ${#done_list[@]} - 1; i >= 0; i--)); do rev+=("${done_list[i]}"); done
-      rollback "$svc" "${rev[@]}"
-    fi
-    done_list+=("$svc")
-  done
-
-  printf '%s\n' "$caddy_sha" >"$CADDY_SHA_FILE"
-  printf '%s %s\n' "$NEW_ID" "$(ts)" >"$STATE_DIR/deployed"
-  docker tag "$APP_IMAGE" "$REPO:current"
-
-  docker image prune -f >/dev/null 2>&1 || true
-  log "update complete: running $(short "$NEW_ID") (rollback image: $rollback_ref)"
+  log "checking for updates (source=$SOURCE image=$APP_IMAGE components=${comps[*]})"
+  local rc=0
+  run_all "$check_only" "${comps[@]}" || rc=1
+  log "summary: $(tr '\t\n' ' ;' <"$RESULTS_FILE")"
+  # Console jobs queued while this run held the lock start now instead of at the next poll.
+  [[ $DRY_RUN == 1 ]] || run_jobs || true
+  exit $rc
 }
 
 # Everything is in functions and main is called on the last line, so bash has parsed the whole
 # script before running it: a `git pull` that rewrites this file mid-run cannot break it.
 main "$@"
-exit $?

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type pg from 'pg';
 import { logger } from '../lib/logger.js';
+import { ResilientPool } from './retry.js';
 
 /**
  * Minimal versioned SQL migration runner: applies migrations/NNNN_name.sql in order,
@@ -16,7 +17,11 @@ export async function migrate(pool: pg.Pool, dir: string): Promise<string[]> {
   const files = readdirSync(dir)
     .filter((f) => /^\d{4}_[a-z0-9_]+\.sql$/.test(f))
     .sort();
-  const client = await pool.connect();
+  // Wait for the primary across a failover / first boot, but keep ONE session for the whole run
+  // (the advisory lock belongs to it): statements are never moved to another connection.
+  const client = await new ResilientPool(pool, {
+    onRetry: (i) => logger.warn(i, 'postgres unavailable for migrations, retrying'),
+  }).rawConnect(Date.now() + 60_000);
   const applied: string[] = [];
   try {
     await client.query('SELECT pg_advisory_lock($1)', [LOCK_KEY]);

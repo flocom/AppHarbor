@@ -3,10 +3,16 @@
  *
  * The deployer renders one site per app into DEPLOYER_CADDY_APPS_FILE (a volume shared with the
  * proxy, mounted there as /etc/caddy-apps/apps.caddy and imported by docker/caddy/Caddyfile),
- * writes it atomically, then POSTs the main Caddyfile to Caddy's admin API (/load, adapted
- * server-side so imports and {$ENV} placeholders resolve in the proxy) over the UNIX socket that
- * only the proxy and the deployer mount. Caddy reloads gracefully: in-flight requests finish on
- * the old config, new requests use the new upstream.
+ * writes it atomically, then POSTs the main Caddyfile to the admin API of EVERY proxy instance
+ * (/load, adapted server-side so imports and {$ENV} placeholders resolve in each proxy) over the
+ * UNIX sockets that only the proxies and the deployer mount (one socket per instance). Caddy
+ * reloads gracefully: in-flight requests finish on the old config, new requests use the new
+ * upstream.
+ *
+ * An instance that does not answer at all (socket missing / refused: it is being recreated by
+ * the updater) is skipped: it reads the apps file when it starts, so it comes back with the new
+ * routes. An instance that answers but REFUSES the configuration fails the apply (the file is
+ * restored and the other instances reloaded back), as does having no reachable instance.
  *
  * Everything interpolated into the generated file is validated against strict patterns, so a
  * database value can never inject Caddyfile syntax.
@@ -90,8 +96,19 @@ function adminRequest(socketPath: string, method: string, path: string, body?: B
   });
 }
 
+/** Connection-level failure: nobody listens on the socket (instance down or being replaced). */
+function isUnreachable(e: unknown): boolean {
+  const code = (e as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'ENOENT' || code === 'ECONNREFUSED' || code === 'ECONNRESET' || code === 'EPIPE';
+}
+
 export class CaddyAdminProxy implements ProxyControl {
-  constructor(private opts: { appsFile: string; caddyfile: string; adminSocket: string }) {}
+  private readonly sockets: string[];
+
+  constructor(private opts: { appsFile: string; caddyfile: string; adminSockets: string[] }) {
+    this.sockets = [...new Set(opts.adminSockets.map((s) => s.trim()).filter(Boolean))];
+    if (!this.sockets.length) throw new Error('no Caddy admin socket configured');
+  }
 
   async current(): Promise<string> {
     return readFile(this.opts.appsFile, 'utf8').catch(() => '');
@@ -103,21 +120,62 @@ export class CaddyAdminProxy implements ProxyControl {
     try {
       await this.reload();
     } catch (e) {
-      // Keep the file in sync with what the proxy runs, so a later reload (auto-update) works.
+      // Keep the file in sync with what the proxies run, so a later reload (auto-update) works,
+      // and put back the previous routes on the instances that already took the new ones.
       await atomicWrite(this.opts.appsFile, previous).catch(() => undefined);
+      await this.reload().catch(() => undefined);
       throw e;
     }
   }
 
-  async reload(): Promise<void> {
+  /** Reload every reachable instance; throws if one refuses the config or none is reachable. */
+  async reload(): Promise<{ reloaded: string[]; unreachable: string[] }> {
     const caddyfile = await readFile(this.opts.caddyfile);
-    const res = await adminRequest(this.opts.adminSocket, 'POST', '/load', caddyfile, 'text/caddyfile');
-    if (res.status !== 200)
-      throw new Error(`caddy refused the configuration (${res.status}): ${res.body.slice(0, 500)}`);
+    const reloaded: string[] = [];
+    const unreachable: string[] = [];
+    const refused: string[] = [];
+    await Promise.all(
+      this.sockets.map(async (sock) => {
+        try {
+          const res = await adminRequest(sock, 'POST', '/load', caddyfile, 'text/caddyfile');
+          if (res.status === 200) reloaded.push(sock);
+          else
+            refused.push(
+              `${sock}: caddy refused the configuration (${res.status}): ${res.body.slice(0, 500)}`,
+            );
+        } catch (e) {
+          if (isUnreachable(e)) unreachable.push(sock);
+          else refused.push(`${sock}: ${(e as Error).message}`);
+        }
+      }),
+    );
+    if (refused.length) throw new Error(refused.join('; '));
+    if (!reloaded.length) throw new Error(`no proxy admin API reachable (${unreachable.join(', ')})`);
+    return { reloaded, unreachable };
   }
 
+  /** Every instance must answer (an instance being replaced shows up here for a few seconds). */
   async ping(): Promise<void> {
-    const res = await adminRequest(this.opts.adminSocket, 'GET', '/config/admin');
-    if (res.status !== 200) throw new Error(`caddy admin API answered ${res.status}`);
+    const errors: string[] = [];
+    await Promise.all(
+      this.sockets.map(async (sock) => {
+        try {
+          const res = await adminRequest(sock, 'GET', '/config/admin');
+          if (res.status !== 200) errors.push(`${sock}: caddy admin API answered ${res.status}`);
+        } catch (e) {
+          errors.push(`${sock}: ${(e as Error).message}`);
+        }
+      }),
+    );
+    if (errors.length) throw new Error(errors.join('; '));
   }
+}
+
+/** Socket list from DEPLOYER_CADDY_ADMIN_SOCKETS (comma separated), else the single socket. */
+export function adminSocketsFrom(list: string | undefined, single: string): string[] {
+  const many = (list ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return many.length ? many : [single];
 }

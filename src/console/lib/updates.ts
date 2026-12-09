@@ -6,7 +6,10 @@
  * and a row for component `updater`:
  *   { state: 'idle'|'checking'|'updating'|'rolling_back'|'paused', job_id, step, started_at,
  *     finished_at, last_result, log_tail: string[] }
- * The console only reads these rows and enqueues `platform_update` jobs.
+ * The console only reads these rows and enqueues `platform_update` jobs. A finished job's result is
+ *   { check_only, components: { <component>: { status, detail } } }
+ * with status one of updated | up-to-date | update-available | failed-rolled-back | skipped-bad |
+ * skipped-manual-pin | check-failed | not-deployed | failed (scripts/lib/platform.sh).
  */
 import { redactLine, redactObject } from './redact.js';
 import { classifyHealth, type Health } from './status.js';
@@ -61,8 +64,19 @@ export interface UpdaterView {
   reported_at: string | null;
 }
 
-export type ComponentOutcome =
-  'updated' | 'up_to_date' | 'failed_rolled_back' | 'skipped_bad_image' | 'failed' | 'unknown';
+export const COMPONENT_OUTCOMES = [
+  'updated',
+  'up_to_date',
+  'update_available',
+  'failed_rolled_back',
+  'skipped_bad_image',
+  'skipped_manual_pin',
+  'check_failed',
+  'not_deployed',
+  'failed',
+  'unknown',
+] as const;
+export type ComponentOutcome = (typeof COMPONENT_OUTCOMES)[number];
 
 export interface ComponentResult {
   component: string;
@@ -169,28 +183,50 @@ export function updaterView(row: { state: unknown; updated_at: Date } | undefine
   };
 }
 
+/** Keys are normalized: lower case, spaces and hyphens -> underscores. */
 const OUTCOMES: Record<string, ComponentOutcome> = {
   updated: 'updated',
   success: 'updated',
   ok: 'updated',
   up_to_date: 'up_to_date',
-  'up-to-date': 'up_to_date',
   uptodate: 'up_to_date',
   unchanged: 'up_to_date',
   noop: 'up_to_date',
+  update_available: 'update_available',
+  available: 'update_available',
   rolled_back: 'failed_rolled_back',
   failed_rolled_back: 'failed_rolled_back',
   rollback: 'failed_rolled_back',
+  skipped_bad: 'skipped_bad_image',
   skipped_bad_image: 'skipped_bad_image',
   bad_image: 'skipped_bad_image',
   skipped: 'skipped_bad_image',
+  skipped_manual_pin: 'skipped_manual_pin',
+  manual_pin: 'skipped_manual_pin',
+  pinned: 'skipped_manual_pin',
+  check_failed: 'check_failed',
+  not_deployed: 'not_deployed',
   failed: 'failed',
   error: 'failed',
 };
 
-function outcomeOf(v: unknown): ComponentOutcome {
+export function outcomeOf(v: unknown): ComponentOutcome {
   if (typeof v !== 'string') return 'unknown';
-  return OUTCOMES[v.toLowerCase().replace(/[\s]+/g, '_')] ?? 'unknown';
+  return (
+    OUTCOMES[
+      v
+        .trim()
+        .toLowerCase()
+        .replace(/[\s-]+/g, '_')
+    ] ?? 'unknown'
+  );
+}
+
+/** "1.2.3 -> 1.2.4" / "sha-abc -> sha-def" in a detail string -> [from, to]. */
+function arrowPair(detail: string | null): [string | null, string | null] {
+  if (!detail) return [null, null];
+  const m = /^\s*(\S{1,100})\s+->\s+(\S{1,100})\s*$/.exec(detail);
+  return m ? [m[1] ?? null, m[2] ?? null] : [null, null];
 }
 
 function resultEntry(component: string, v: unknown): ComponentResult {
@@ -198,12 +234,17 @@ function resultEntry(component: string, v: unknown): ComponentResult {
   const o = obj(v);
   let outcome = outcomeOf(o.outcome ?? o.result ?? o.status);
   if (outcome === 'failed' && (o.rolled_back === true || o.rollback === true)) outcome = 'failed_rolled_back';
+  const detail = str(o.detail ?? o.message ?? o.error ?? o.reason, 500);
+  const from = str(o.from ?? o.from_version ?? o.previous_version);
+  const to = str(o.to ?? o.to_version ?? o.new_version);
+  // The host updater reports versions as a "from -> to" detail.
+  const [aFrom, aTo] = from || to ? [null, null] : arrowPair(detail);
   return {
     component,
     outcome,
-    from: str(o.from ?? o.from_version ?? o.previous_version),
-    to: str(o.to ?? o.to_version ?? o.new_version),
-    message: str(o.message ?? o.error ?? o.reason, 500),
+    from: from ?? aFrom,
+    to: to ?? aTo,
+    message: aFrom ? null : detail,
   };
 }
 

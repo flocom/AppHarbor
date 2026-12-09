@@ -10,7 +10,7 @@ import { createDb } from '../db/client.js';
 import { keyRingFrom } from '../lib/crypto.js';
 import { logger } from '../lib/logger.js';
 import { createRedis } from '../lib/redis.js';
-import { CaddyAdminProxy } from '../platform/deployer/caddy.js';
+import { adminSocketsFrom, CaddyAdminProxy } from '../platform/deployer/caddy.js';
 import { Deployer } from '../platform/deployer/deployer.js';
 import { DockerRuntime } from '../platform/deployer/docker-runtime.js';
 import { GithubClient } from '../platform/deployer/github.js';
@@ -89,7 +89,7 @@ async function main() {
     proxy: new CaddyAdminProxy({
       appsFile: e.DEPLOYER_CADDY_APPS_FILE,
       caddyfile: e.DEPLOYER_CADDYFILE,
-      adminSocket: e.DEPLOYER_CADDY_ADMIN_SOCKET,
+      adminSockets: adminSocketsFrom(e.DEPLOYER_CADDY_ADMIN_SOCKETS, e.DEPLOYER_CADDY_ADMIN_SOCKET),
     }),
     github: new GithubClient(e.GITHUB_API_BASE),
     pg: pgProv,

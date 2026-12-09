@@ -155,14 +155,31 @@ function safeJson(s: string): unknown {
 
 export const BACKUP_MAX_AGE_MS = 26 * 3600_000;
 
-/** Time of the last successful backup from the `backup` component state, if any. */
-export function lastBackupAt(state: unknown): Date | null {
-  if (!state || typeof state !== 'object') return null;
-  const o = state as Record<string, unknown>;
-  const v = pick(o, ['last_success_at', 'last_backup_at', 'last_success', 'last_backup', 'finished_at']);
+const asDate = (v: unknown): Date | null => {
   if (typeof v !== 'string' && typeof v !== 'number') return null;
   const d = new Date(v);
   return Number.isNaN(d.getTime()) ? null : d;
+};
+
+/**
+ * Time of the last successful backup from the `backup` component state, if any.
+ * scripts/pg-backup.sh publishes (merged into the row) `{state: running|ok|failed|restoring,
+ * started_at, finished_at, last_success_at, last_error, repository: {last_backup_at, ...}}`.
+ * `finished_at` is also set by a FAILED run, so it only counts when the state is ok and nothing
+ * more precise is present; `repository.last_backup_at` is the newest backup pgBackRest holds.
+ */
+export function lastBackupAt(state: unknown): Date | null {
+  if (!state || typeof state !== 'object') return null;
+  const o = state as Record<string, unknown>;
+  const repo =
+    o.repository && typeof o.repository === 'object' ? (o.repository as Record<string, unknown>) : {};
+  const candidates = [
+    asDate(pick(o, ['last_success_at', 'last_backup_at', 'last_success', 'last_backup'])),
+    asDate(repo.last_backup_at),
+  ].filter((d): d is Date => d !== null);
+  if (candidates.length) return new Date(Math.max(...candidates.map((d) => d.getTime())));
+  const st = typeof o.state === 'string' ? o.state.toLowerCase() : '';
+  return st === 'ok' || st === 'success' ? asDate(o.finished_at) : null;
 }
 
 // ---- alerts ----

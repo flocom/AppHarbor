@@ -1,4 +1,6 @@
-# Reverse proxy: the app-host colours (blue/green) and the apps deployed by the deployer.
+# Reverse proxy: the app-host colours (blue/green), the admin console and the apps deployed by
+# the deployer. Two identical instances run this file (services `proxy` and `proxy-2`, both
+# reachable as `proxy` on the edge network); the updater replaces them one at a time.
 #
 #   cloudflared ──► proxy:8080 ──┬─► app-host-blue:3000 / app-host-green:3000   (Host = PUBLIC_URL's host)
 #                                ├─► console:3100                               (Host = CONSOLE_HOSTNAME)
@@ -20,13 +22,16 @@
 # * Client IP: Cloudflare sets CF-Connecting-IP, which the app-host uses for its rate limit; Caddy
 #   passes it through unchanged. X-Forwarded-For / -Proto from cloudflared are trusted (private
 #   ranges = the Docker networks; app networks are aborted above) so the original values are kept.
-# * The admin API listens on a UNIX socket in the `caddy-admin` volume (shared with the deployer
-#   only), never on TCP. Graceful reload (no dropped connection):
+# * The admin API of each instance listens on its own UNIX socket in the `caddy-admin` volume
+#   (CADDY_ADMIN_SOCKET: /run/caddy-admin/proxy-1.sock, proxy-2.sock; shared with the deployer
+#   only), never on TCP. The deployer reloads every instance after a deploy. Graceful reload by
+#   hand (no dropped connection), for each instance:
 #     docker compose exec proxy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+#     docker compose exec proxy-2 caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
 #   scripts/auto-update.sh (caddy_reload) does this when this file changes. The whole
 #   docker/caddy/ directory is mounted (not just this file) so a `git pull` is visible inside.
 {
-	admin unix//run/caddy-admin/admin.sock|0222
+	admin unix/{$CADDY_ADMIN_SOCKET:/run/caddy-admin/admin.sock}|0222
 	# `abort` is sorted after handle/reverse_proxy/respond by default, which would make the
 	# app-network guard below a no-op: run it before anything else in every site.
 	order abort first

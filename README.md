@@ -13,7 +13,9 @@ config file. Adding an app requires no code change.**
 - **Shopify App Pricing** — zero billing code: the active subscription is read and cached, plans map to limits
 - Quota worker: Redis → Postgres consolidation, hourly enforcement through an **app-owned `$app` shop metafield** read by your theme extension / Function, monthly reset, GDPR purges with audit log
 - Runs on Oracle Cloud ARM64 behind Cloudflare Tunnel, capped by a **systemd slice expressed as a percentage of the machine**
-- **Zero-downtime automatic updates**: CI tests and publishes a multi-arch image to GHCR, a systemd timer rolls it out blue/green behind Caddy, with automatic rollback
+- **Zero-downtime automatic updates**: CI tests, signs (cosign keyless) and publishes a multi-arch image to GHCR, a systemd timer verifies and rolls it out blue/green behind Caddy, with automatic rollback; the platform services (PostgreSQL minor, Redis, HAProxy, etcd, Caddy, cloudflared) are kept up to date one container at a time, and the console can trigger an update at any time
+- **High availability on one VM**: PostgreSQL 16 with Patroni (2 nodes + etcd, automatic failover, synchronous replication), Redis 7 with 2 nodes + 3 Sentinels, HAProxy in front of both, two Caddy proxies and two cloudflared connectors; resilient database / Redis clients ride out failovers
+- **Backups**: daily encrypted pgBackRest backups with point-in-time recovery, optional off-site copy to S3, a scripted restore test and disaster restore; tested PostgreSQL major upgrade path with automatic rollback
 
 ---
 
@@ -21,21 +23,26 @@ config file. Adding an app requires no code change.**
 
 1. [Quick start](#quick-start)
 2. [Architecture](#architecture)
-3. [Adding an app, step by step](#adding-an-app-step-by-step)
-4. [App config reference](#app-config-reference)
-5. [HTTP routes](#http-routes)
-6. [Billing, quotas and the blocking metafield](#billing-quotas-and-the-blocking-metafield)
-7. [Deploying on Oracle Cloud + Cloudflare Tunnel](#deploying-on-oracle-cloud--cloudflare-tunnel)
-8. [Automatic updates (zero downtime)](#automatic-updates-zero-downtime)
-9. [Admin console](#admin-console)
-10. [Deploying your Shopify apps (Netlify-like)](#deploying-your-shopify-apps-netlify-like)
-11. [Resource caps](#resource-caps)
-12. [Backups and restore](#backups-and-restore)
-13. [Key rotation](#key-rotation)
-14. [Security model](#security-model)
-15. [Development and tests](#development-and-tests)
-16. [Troubleshooting](#troubleshooting)
-17. [Assumptions and Shopify doc uncertainties](#assumptions-and-shopify-doc-uncertainties)
+3. [First-time setup (checklist)](#first-time-setup-checklist)
+4. [High availability](#high-availability)
+5. [Adding an app, step by step](#adding-an-app-step-by-step)
+6. [App config reference](#app-config-reference)
+7. [HTTP routes](#http-routes)
+8. [Billing, quotas and the blocking metafield](#billing-quotas-and-the-blocking-metafield)
+9. [Deploying on Oracle Cloud + Cloudflare Tunnel](#deploying-on-oracle-cloud--cloudflare-tunnel)
+10. [Migrating from the single-node layout](#migrating-from-the-single-node-layout)
+11. [Automatic updates (zero downtime)](#automatic-updates-zero-downtime)
+12. [Admin console](#admin-console)
+13. [Deploying your Shopify apps (Netlify-like)](#deploying-your-shopify-apps-netlify-like)
+14. [Resource caps](#resource-caps)
+15. [Backups and restore](#backups-and-restore)
+16. [PostgreSQL major upgrades](#postgresql-major-upgrades)
+17. [Platform integration (deployer, console)](#platform-integration-deployer-console)
+18. [Key rotation](#key-rotation)
+19. [Security model](#security-model)
+20. [Development and tests](#development-and-tests)
+21. [Troubleshooting](#troubleshooting)
+22. [Assumptions and Shopify doc uncertainties](#assumptions-and-shopify-doc-uncertainties)
 
 ---
 
@@ -52,43 +59,87 @@ curl -L https://github.com/flocom/AppHarbor/archive/refs/heads/main.tar.gz | tar
 ```
 
 ```bash
-cp .env.example .env && chmod 600 .env    # fill in passwords, TOKEN_ENCRYPTION_KEYS, tunnel token, app secrets
+scripts/init-env.sh                       # creates .env (mode 0600) and generates every secret; never overwrites
 ```
+
+Then edit `.env` for what only you know: `PUBLIC_URL`, `PLATFORM_BASE_DOMAIN`, `CONSOLE_HOSTNAME`,
+`CLOUDFLARE_TUNNEL_TOKEN`, `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD` and the per-app client secrets
+(the script lists what is left). Copy `TOKEN_ENCRYPTION_KEYS`, `BACKUP_CIPHER_PASS` (and ideally
+the whole `.env`) to a password manager **off the host**: without them neither the stored tokens
+nor the backups can be recovered.
 
 ```bash
 sudo scripts/install-slice.sh             # systemd slice: MemoryHigh 35%, MemoryMax 40%, CPUQuota 50%
 ```
 
 ```bash
-docker compose pull && docker compose up -d     # image built by CI (ghcr.io/flocom/appharbor:latest)
+docker compose pull --ignore-buildable && docker compose build pg-1 && docker compose up -d --wait   # app image built by CI (ghcr.io/flocom/appharbor:latest)
 ```
 
-Or build the image from your checkout instead of pulling it (same image name, see `APP_IMAGE`):
+Or build the app image from your checkout instead of pulling it (same image name, see `APP_IMAGE`):
 
 ```bash
-docker compose build && docker compose up -d
+docker compose build && docker compose up -d --wait
 ```
+
+The PostgreSQL image (`apphost-patroni:16`: the official `postgres:16-bookworm`, digest-pinned,
+plus Patroni and pgBackRest) is always built locally from `docker/patroni/`.
 
 ```bash
 docker compose ps && docker compose logs -f app-host-blue app-host-green
 ```
 
 ```bash
-sudo scripts/install-autoupdate.sh        # optional: zero-downtime automatic updates (systemd timer)
+sudo scripts/install-autoupdate.sh        # updates, console job runner, daily backups, app-pool firewall, DOCKER_GID
 ```
+
+The Cloudflare, console and GitHub steps are in the ordered
+[First-time setup checklist](#first-time-setup-checklist).
 
 ---
 
 ## Architecture
 
+Every service of `docker-compose.yml` (no published port: the only way in is the Cloudflare
+Tunnel; `[name]` = Docker network, `internal` ones have no route to the internet):
+
+```
+ Internet ─► Cloudflare edge (Access protects CONSOLE_HOSTNAME)
+                 │ one tunnel, two connectors
+         cloudflared-1   cloudflared-2                                        [edge]
+                 │ http://proxy:8080  (Docker DNS alias `proxy` = both Caddy instances)
+         ┌───────┴────────┐
+       proxy           proxy-2      Caddy, same Caddyfile, admin API on a unix socket each
+         │  Host = PUBLIC_URL host ────────► app-host-blue / app-host-green :3000  [edge]
+         │  Host = CONSOLE_HOSTNAME ───────► console :3100                        [edge]
+         │  Host = <slug>.PLATFORM_BASE_DOMAIN ► appharbor-app-<slug>-<colour>  [appnet-<slug>]
+         │  anything else: 404; requests coming FROM the app pool: aborted
+         │
+ app-host-blue/green, worker, console, deployer ──[platform, internal]──┐
+ deployed app <slug> ──[appnet-<slug>, one per app]── (only if it asked) ┤
+                                                                        ▼
+                          haproxy-1 ═══ haproxy-2   aliases pg (:5432 primary, :5433 replica),
+                                │                   pg-replica, redis (:6379 master, :6381/:6382 nodes)
+                                │ [backend, internal]
+        pg-1 ◄═ Patroni ═► pg-2        redis-1 ◄═══► redis-2      sentinel-1/2/3
+          └──────[dcs, internal]──── etcd
+ budget (one-shot) ─► budget.env (heaps, connection pools, APPS_MEM_BUDGET_MB, REDIS_NODES)
+ deployer ──[deployer-egress]──► api.github.com          deployer ─► caddy-admin sockets (both proxies)
+ deployer ─(unix socket)─► docker-guard (no network) ─► /var/run/docker.sock (filtered API)
+ host: systemd timers apphost-autoupdate / apphost-jobs / apphost-backup (scripts/auto-update.sh,
+       scripts/pg-backup.sh) and appharbor-host-security (app pool firewall)
+```
+
+Inside the app-host (built-in apps) and the worker:
+
 ```
                  Shopify admin (App Bridge iframe)    Storefront (theme extension)       Shopify platform
                           │  session token                 │ /apps/<subpath>/usage        │ webhooks
                           ▼                                ▼ (app proxy, signed)          ▼ (HMAC)
-   Internet ──► Cloudflare edge ──► cloudflared (tunnel, no open port)
+   Internet ──► Cloudflare edge ──► cloudflared-1 + cloudflared-2 (one tunnel, 2 connectors, no open port)
                                             │
                                             ▼
-                              proxy (Caddy :8080, health checks + retries)
+                        proxy / proxy-2 (Caddy :8080, alias `proxy`, health checks + retries)
                                     │                         │
                                     ▼                         ▼
               ┌──── app-host-blue ───── = ───── app-host-green (Hono, Node 22, N cluster workers each) ┐
@@ -100,7 +151,7 @@ sudo scripts/install-autoupdate.sh        # optional: zero-downtime automatic up
               │ /healthz /readyz                                                                      │
               └───────────────┬───────────────────────────────┬──────────────────────────────────────┘
                               │                               │
-                     PostgreSQL 16 (durable)          Redis 7 (AOF, noeviction)
+          PostgreSQL 16 via pg:5432 (Patroni HA)    Redis 7 via redis:6379 (Sentinel HA)
                      shops, subscriptions,            usage counters, rate limits,
                      usage_daily/monthly, webhook     locks, quota flags
                      events, gdpr_requests, audit
@@ -112,6 +163,8 @@ sudo scripts/install-autoupdate.sh        # optional: zero-downtime automatic up
               │ */5   GDPR execution safety net + webhook retries      daily: retention     │
               └─────────────────────────────────────────────────────────────────────────────┘
 ```
+
+See [High availability](#high-availability) for what sits behind `pg:5432` and `redis:6379`.
 
 **Two app-host colours.** `app-host-blue` and `app-host-green` are identical and both serve
 traffic: Caddy round-robins them, checks `/healthz` every second and retries a request that could
@@ -148,6 +201,143 @@ infrastructure service.
 token, scopes, installed/uninstalled, plan, quota state), `subscriptions`, `usage_daily`,
 `usage_monthly`, `webhook_events` (dedup), `gdpr_requests`, `audit_log`.
 On `app/uninstalled` the tokens are deleted immediately; everything else is purged on `shop/redact`.
+
+---
+
+## First-time setup (checklist)
+
+Do these once, in this order. Everything else (secrets, `DOCKER_GID`, `pg_hba.conf` rules, the
+app-pool firewall, the per-app database and Redis users) is automatic.
+
+1. **Host.** A linux/arm64 or amd64 VM with Docker Engine + the compose plugin (see
+   [Deploying on Oracle Cloud](#deploying-on-oracle-cloud--cloudflare-tunnel)), the checkout, then
+   `sudo scripts/install-slice.sh`.
+2. **`.env`.** `scripts/init-env.sh`, then fill in `PUBLIC_URL`, `PLATFORM_BASE_DOMAIN`,
+   `CONSOLE_HOSTNAME` and the per-app client secrets. Back up `TOKEN_ENCRYPTION_KEYS`,
+   `BACKUP_CIPHER_PASS` and the whole `.env` off the host.
+3. **Cloudflare Tunnel.** Zero Trust → Networks → Tunnels → _Create a tunnel_ (cloudflared) → copy
+   the token into `CLOUDFLARE_TUNNEL_TOKEN`. Add three **public hostnames**, all with the service
+   `http://proxy:8080`:
+
+   | Public hostname            | Served by                                            |
+   | -------------------------- | ---------------------------------------------------- |
+   | the host of `PUBLIC_URL`   | app-host-blue / app-host-green (built-in apps)       |
+   | `*.<PLATFORM_BASE_DOMAIN>` | your deployed apps (`<slug>.<PLATFORM_BASE_DOMAIN>`) |
+   | `CONSOLE_HOSTNAME`         | the admin console (only behind Access, step 5)       |
+
+   `proxy` is a Docker network alias carried by **both** Caddy instances (`proxy` and `proxy-2`)
+   on the `edge` network: Docker's DNS answers it with both addresses, so each cloudflared
+   connector spreads its origin connections over the two proxies, and when one proxy is gone its
+   address disappears from the answer and new connections go to the other (requests in flight on
+   a connection to the stopped proxy fail once; cloudflared keeps origin connections alive, so
+   the spread is per connection, not per request). Caddy routes by `Host`.
+
+4. **DNS.** The dashboard creates the records of the `PUBLIC_URL` host and `CONSOLE_HOSTNAME`.
+   Add the wildcard by hand: a **proxied CNAME** `*.<PLATFORM_BASE_DOMAIN>` →
+   `<tunnel-id>.cfargotunnel.com`. TLS ends at Cloudflare (Universal SSL covers one level of
+   wildcard under your zone; deeper names need an Advanced certificate).
+5. **Cloudflare Access** for the console: Zero Trust → Access → Applications → _Self-hosted_,
+   domain `CONSOLE_HOSTNAME`, an _Allow_ policy on named emails, session ≤ 24 h. Put the
+   **Application Audience (AUD) Tag** in `CF_ACCESS_AUD` and `<team>.cloudflareaccess.com` in
+   `CF_ACCESS_TEAM_DOMAIN`. Never publish the console hostname without it.
+6. **Start the stack.** New host: the `docker compose` commands of the [Quick start](#quick-start).
+   Existing single-node deployment (services `postgres` / `redis`): `sudo scripts/migrate-to-ha.sh
+--check`, then `--yes` instead (see [Migrating](#migrating-from-the-single-node-layout)).
+   Check: `curl https://<PUBLIC_URL host>/readyz` and `docker compose exec pg-1 patronictl list`.
+7. **Host services.** `sudo scripts/install-autoupdate.sh`: cosign, the update / job runner /
+   backup timers, `DOCKER_GID` in `.env` (when missing) and the app-pool firewall
+   (`scripts/install-host-security.sh`: apps cannot reach the host or 169.254.169.254; a systemd
+   unit re-applies it at boot and after each Docker restart). If the GHCR package is private:
+   `sudo docker login ghcr.io` first. Then the first backup and its test:
+   `sudo scripts/pg-backup.sh backup && sudo scripts/pg-backup.sh restore-test`.
+8. **First console administrator.** Open the printed one-time link (15 minutes, that email only)
+   and register a passkey, then a second one (hardware key or another device) from Settings:
+
+   ```bash
+   docker compose exec console node dist/console/cli/bootstrap.js --email you@example.com --name "Your Name"
+   ```
+
+9. **GitHub token** (for deployed apps): a fine-grained token, _Contents: Read-only_ +
+   _Metadata: Read-only_ on the app repositories only, pasted in the console → Settings → GitHub
+   token (stored encrypted, never shown again). See [Deploying your Shopify apps](#deploying-your-shopify-apps-netlify-like).
+10. **Apps.** Built-in apps: [Adding an app](#adding-an-app-step-by-step). Your own apps: console
+    → Apps → _New app_.
+
+---
+
+## High availability
+
+Everything runs on one VM (one failure domain): HA here protects against a crashed or killed
+process, a container or database bug, and makes updates and restarts invisible. It does not
+protect against losing the VM itself (that is what backups and the off-site copy are for).
+
+```
+ app-host-blue/green, worker, deployer, console, deployed apps (networks: platform / per-app)
+        │ postgres://…@pg:5432          │ postgres://…@pg-replica:5433 (read-only)   │ redis://…@redis:6379
+        ▼                               ▼                                            ▼
+ ┌──────────── haproxy-1 ═══ haproxy-2 (same aliases pg, pg-replica, redis; clients use either) ────────────┐
+ │ :5432 → the Patroni leader (GET /primary)   :5433 → a healthy replica   :6379 → the Redis master        │
+ │ :6381 / :6382 → redis-1 / redis-2 directly (REDIS_NODES, for per-node ACL management)                  │
+ └──────┬─────────────────────────┬──────────────────────────────────┬──────────────────┬───────────────┘
+        ▼                         ▼                                  ▼                  ▼
+   pg-1 (Patroni) ◄─ streaming ─► pg-2 (Patroni)               redis-1 ◄─ replication ─► redis-2
+        │   synchronous replication, pg_rewind                      ▲  sentinel-1 / -2 / -3 (quorum 2)
+        ▼                                                           │  elect the master, fail over
+   etcd (leader key, cluster config; failsafe mode keeps the leader if etcd is briefly gone)
+   pgbackrest volume: encrypted WAL archive + backups (both nodes, PITR)
+```
+
+**PostgreSQL** — two Patroni nodes (`pg-1`, `pg-2`) on the official `postgres:16-bookworm` image,
+etcd as the DCS. The leader takes writes; the replica streams from it in **synchronous** mode
+(`synchronous_mode: on`, not strict: a commit waits for the replica while it is healthy, and
+writes continue alone if it is down). Leader TTL 20 s; `pg_rewind` brings a failed leader back as
+a replica; `failsafe_mode` keeps the leader running through a short etcd outage. Clients never
+address a node: HAProxy checks Patroni's REST API every second and routes `pg:5432` to the leader
+only and `pg-replica:5433` to a healthy replica (falling back to the leader).
+
+**Redis** — `redis-1` and `redis-2` (AOF + RDB, `noeviction`) with three Sentinels (quorum 2).
+HAProxy routes `redis:6379` to the node that reports `role:master`. A returning old master always
+starts as a replica (its entrypoint asks the Sentinels first), so there are never two writable
+masters. Users and passwords live in an ACL file on each node's volume.
+
+**Applications** — the pool (`src/db/client.ts`, `src/db/retry.ts`) retries new connections and
+the statements a failover interrupts, for `PG_RETRY_WINDOW_MS` (30 s) with jittered backoff: a
+statement the server reports as not executed (`57P01`, `57P03`, `25006` read-only, `08001`...) is
+re-run on a fresh connection; one whose connection died mid-flight only when it is idempotent
+(reads, `ON CONFLICT` upserts); nothing inside a transaction except `BEGIN`. ioredis reconnects on
+its own and on `READONLY` replies. `/readyz` fails while the database is unreachable; `/healthz`
+(used by Caddy for routing) stays up so requests that do not need the database keep being served.
+
+**Edge** — `proxy` and `proxy-2` (Caddy, network alias `proxy`, one is enough to serve; both load
+the same routes, see [First-time setup](#first-time-setup-checklist) step 3), and `cloudflared-1`
+and `cloudflared-2` (two connectors of the same tunnel: Cloudflare spreads requests over both and
+stops using one that disconnects).
+
+**Measured** on the reference setup (docker, 150 requests/s through Caddy to the app, mix of
+`/healthz`, `/readyz` and a webhook that writes to PostgreSQL):
+
+| Event                                                              | Failed requests | Notes                          |
+| ------------------------------------------------------------------ | --------------- | ------------------------------ |
+| Planned switchover (`patronictl switchover`)                       | 0 / 5 361       | p99 1.0 s during the switch    |
+| `kill -9` of the PostgreSQL leader container                       | 0 / 6 330       | longest request 18.8 s (retry) |
+| Redis master killed, Sentinel failover                             | 0 / 3 653       |                                |
+| Rolling update of etcd, HAProxy, Redis, PostgreSQL 16 minor, Caddy | 0 / 34 482      | p99 16 ms, max 1.6 s           |
+| Rolling update of app-host blue/green + worker                     | 0 / 9 943       | max 86 ms                      |
+| Failed update (broken HAProxy image) rolled back automatically     | 0 / 11 301      |                                |
+
+**Day to day**
+
+```bash
+docker compose exec pg-1 patronictl list                       # leader, replica, lag, timeline
+```
+
+```bash
+docker compose exec pg-1 patronictl switchover --force          # planned leader change (zero downtime)
+```
+
+```bash
+docker compose exec sentinel-1 redis-cli -p 26379 sentinel masters
+```
 
 ---
 
@@ -299,27 +489,81 @@ retries with a fresh token.
 
 1. **VM**: Ampere A1 (ARM64), Ubuntu 22.04/24.04, Docker Engine + compose plugin
    (`docker info --format '{{.CgroupDriver}}'` should print `systemd` on cgroup v2). All images are
-   multi-arch (`node:22-bookworm-slim`, `postgres:16-alpine`, `redis:7-alpine`, `cloudflare/cloudflared`).
+   multi-arch (`node:22-bookworm-slim`, `postgres:16-bookworm`, `redis:7-alpine`, `haproxy:3.2-alpine`,
+   `quay.io/coreos/etcd`, `caddy:2-alpine`, `cloudflare/cloudflared`) and pinned by digest.
    Recommended: `sudo sysctl -w vm.overcommit_memory=1` (persist it in `/etc/sysctl.d/`) for Redis.
 2. **No open port.** Keep the Oracle security list / iptables closed for HTTP(S); the compose file
    publishes no port.
-3. **Cloudflare Tunnel**: Zero Trust → Networks → Tunnels → Create tunnel (cloudflared) → copy the
-   token into `CLOUDFLARE_TUNNEL_TOKEN`. Add a public hostname `apps.example.com` → service
-   `http://proxy:8080` (the Caddy proxy in front of the two app-host colours). Set
-   `PUBLIC_URL=https://apps.example.com`.
-4. `sudo scripts/install-slice.sh`, then `docker compose pull && docker compose up -d` (or
-   `docker compose build && docker compose up -d` to build locally). The app-host applies SQL
-   migrations at boot (advisory lock); the worker waits for it to be healthy.
-5. Check: `curl https://apps.example.com/readyz`.
-6. Optional but recommended: `sudo scripts/install-autoupdate.sh` (next section).
+3. **Cloudflare Tunnel, DNS and Access**: steps 3 to 5 of the
+   [First-time setup checklist](#first-time-setup-checklist) (every public hostname →
+   `http://proxy:8080`).
+4. `sudo scripts/install-slice.sh`, then the commands of the [Quick start](#quick-start). Patroni
+   bootstraps the cluster on first start (roles `apphost`, `platform_admin`, group role
+   `appharbor_apps`, the pgBackRest stanza); the app-host applies SQL migrations at boot
+   (advisory lock); the worker waits for it to be healthy.
+5. Check: `curl https://apps.example.com/readyz` and `docker compose exec pg-1 patronictl list`.
+6. `sudo scripts/install-autoupdate.sh`: automatic updates, the console's job runner, the
+   daily backup and the app-pool firewall (next sections). Then take the first backup and test it:
+   `sudo scripts/pg-backup.sh backup && sudo scripts/pg-backup.sh restore-test`.
 
-**Upgrading a deployment from the single `app-host` layout** (before blue/green): pull the new
-code, change the tunnel's public hostname service from `http://app-host:3000` to
-`http://proxy:8080` in the Cloudflare dashboard, then once (a few seconds of downtime):
+An existing deployment of the single-node layout (services `postgres` and `redis`) is converted
+with one command: see the next section.
+
+---
+
+## Migrating from the single-node layout
+
+Deployments made before the HA layout run one `postgres` and one `redis` container.
+`scripts/migrate-to-ha.sh` converts them once, and can convert back. The old PostgreSQL volume
+(`<project>_pgdata`) is **never modified or deleted** by the migration.
+
+1. Pull this version (`git pull`), add the new secrets to `.env` with `scripts/init-env.sh`
+   (it only fills what is missing: `PG_SUPERUSER_PASSWORD`, `PG_REPLICATION_PASSWORD`,
+   `PG_REWIND_PASSWORD`, `PATRONI_API_PASSWORD`, `PG_PLATFORM_ADMIN_PASSWORD`,
+   `REDIS_MONITOR_PASSWORD`, `SENTINEL_PASSWORD`, `BACKUP_CIPHER_PASS`), and check:
+
+   ```bash
+   sudo scripts/migrate-to-ha.sh --check
+   ```
+
+2. Migrate (**downtime**, see below):
+
+   ```bash
+   sudo scripts/migrate-to-ha.sh --yes
+   ```
+
+   It pulls/builds the new images first (no downtime yet), stops the app writers, dumps every
+   database (with row counts) into `.update-state/migrate-<timestamp>/` (mode 0700), removes the
+   old `postgres` / `redis` containers (volumes kept), starts etcd, Patroni, Redis + Sentinels and
+   HAProxy (`redis-1` reuses the old `redisdata` volume: Redis data carries over as is), restores
+   the dump (the old superuser owner `apphost` becomes a normal role; per-app roles keep their
+   password but never superuser), compares the row counts table by table, starts the whole stack
+   on the new layout, retires the single `cloudflared` once `cloudflared-1/2` are healthy, and takes
+   the first full backup. A failure before the restore is verified restarts the old containers on
+   their untouched volumes.
+
+3. Install the new timers: `sudo scripts/install-autoupdate.sh`.
+
+**Downtime**, measured with a 38 MB database at 100 requests/s: the script took 64 s, requests
+failed for ~27–30 s (between "stopping the app writers" and the restarted app-hosts being
+healthy). It grows with the dump/restore time (about 1 min per GB on the reference VM).
+
+**Rollback** (also with downtime, ~20 s in the same test; nothing written since the migration is
+lost: the HA database is dumped and restored into the old container):
 
 ```bash
-docker compose up -d --remove-orphans
+sudo scripts/migrate-to-ha.sh --rollback --yes
 ```
+
+It dumps the HA database, makes `redis-1` (the old Redis volume) the master, stops the HA
+services (their volumes are kept), brings back `postgres` and `redis` from the last git commit
+whose `docker-compose.yml` had them, restores the dump into the old `postgres` and starts
+everything. Then check out a release with the single-node `docker-compose.yml`, or the next update
+will expect the HA layout. To migrate again later, first remove the HA volumes listed by
+`--check` (`docker volume rm <project>_pg-1-data ...`).
+
+`scripts/auto-update.sh` refuses to update a stack that still runs the single-node layout and
+logs that the migration is needed.
 
 ---
 
@@ -332,10 +576,14 @@ git push ──► GitHub Actions (.github/workflows/ci.yml)
                lint, format, typecheck, unit + integration tests (Postgres 16 / Redis 7)
                └─ tests pass ──► docker buildx linux/arm64 + linux/amd64 ──► ghcr.io/<owner>/appharbor
                                   tags: latest (default branch), <branch>, sha-<short>, v* semver
+                                  cosign keyless signature (GitHub OIDC identity of ci.yml)
 
 server: apphost-autoupdate.timer (every 5 min) ──► scripts/auto-update.sh
   1. git pull --ff-only (compose file / Caddyfile updates)  +  docker pull $APP_IMAGE
-  2. nothing new? "up to date", exit
+     + cosign verify: identity https://github.com/<owner>/AppHarbor/.github/workflows/ci.yml@refs/heads/main,
+       issuer https://token.actions.githubusercontent.com (UPDATE_VERIFY_SIGNATURE=1, the default);
+       an unsigned image or a wrong identity is refused and marked bad
+  2. nothing new? "up to date"
   3. tag the running image <repo>:rollback, re-run the budget container
   4. recreate app-host-blue ── it drains (/healthz 503 to the proxy probe, Caddy routes everything
      to green within ~1s, in-flight requests finish) ── new blue healthy ── same for green ── worker
@@ -370,6 +618,10 @@ rolled-back rollout: 0 failed requests.
    sudo scripts/install-autoupdate.sh                  # every 5 min; --interval 15min to change
    ```
 
+   It installs `cosign` (pinned, arm64/amd64) and three hardened systemd units:
+   `apphost-autoupdate.timer` (updates), `apphost-jobs.timer` (console jobs, every ~15 s) and
+   `apphost-backup.timer` (daily backup, `--backup-at 03:17` by default).
+
 **Day to day**
 
 ```bash
@@ -397,7 +649,15 @@ sudo systemctl disable --now apphost-autoupdate.timer   # or stop the timer alto
 ```
 
 ```bash
-sudo scripts/install-autoupdate.sh --status         # timer, last runs, last log lines
+sudo scripts/install-autoupdate.sh --status         # timers, last runs, last log lines
+```
+
+```bash
+sudo scripts/auto-update.sh --check-only            # look for updates of every component, change nothing
+```
+
+```bash
+sudo scripts/auto-update.sh --components redis,haproxy   # update only these components now
 ```
 
 Settings (environment or `.env`): `APP_IMAGE`, `UPDATE_SOURCE` (`registry`|`git`),
@@ -414,16 +674,61 @@ schema for a few seconds, and a rollback runs the previous code against it indef
 columns/tables (nullable or with defaults) in one release, start using them in the code, and only
 drop or rename what the previous release used in a later release.
 
+**Platform services** (same run, after the app tier; `UPDATE_PLATFORM=1`). Each third-party
+image is pinned as `repo:tag@sha256:digest`; the updater looks for a newer digest of the same
+floating tag (or a newer patch release for etcd / a newer cloudflared release), pulls it (with a
+fallback mirror when Docker Hub rate-limits), records the new pin in a managed block at the end of
+`.env`, and rolls it out one container at a time:
+
+| Component     | Tracks                         | Rollout                                                                   |
+| ------------- | ------------------------------ | ------------------------------------------------------------------------- |
+| `postgres`    | `postgres:16-bookworm` (minor) | rebuild `apphost-patroni`, replica first, switchover, then the old leader |
+| `redis`       | `redis:7-alpine`               | replica, Sentinel failover, old master, then the Sentinels one by one     |
+| `haproxy`     | `haproxy:3.2-alpine`           | `haproxy-1`, wait healthy, `haproxy-2`                                    |
+| `etcd`        | same minor, newest patch       | recreated in place (Patroni failsafe mode rides it out)                   |
+| `proxy`       | `caddy:2-alpine`               | `proxy`, wait healthy, `proxy-2`                                          |
+| `cloudflared` | newest release                 | `cloudflared-1`, wait connected, `cloudflared-2`                          |
+
+A component that does not come back healthy is rolled back to its previous pin and the new digest
+is marked bad. **The PostgreSQL major version is never changed automatically** (16 stays 16, see
+[PostgreSQL major upgrades](#postgresql-major-upgrades)). A pin you set yourself outside the
+managed block is respected: that component is only reported.
+
+**From the console** (manual update at any time). The console inserts a `platform_jobs` row; the
+host job runner (`apphost-jobs.timer`, every ~15 s, sharing the updater's lock) claims it with
+`FOR UPDATE SKIP LOCKED` and runs it:
+
+| Job kind                    | Payload                                       | Does                                     |
+| --------------------------- | --------------------------------------------- | ---------------------------------------- |
+| `platform_update`           | `{check_only?, components?, override_pause?}` | check, or update the listed components   |
+| `platform_backup`           | `{}`                                          | `scripts/pg-backup.sh backup`            |
+| `platform_pg_major_upgrade` | `{target_major: "17"}`                        | `scripts/pg-major-upgrade.sh` (downtime) |
+
+`components` is a subset of `app-host`, `worker`, `deployer`, `console`, `proxy`, `postgres`,
+`redis`, `haproxy`, `etcd`, `cloudflared` (default: all). While updates are paused
+(`.update-state/paused`) a job is refused unless it has `override_pause: true`. Progress is
+published in `platform_status`: the `updater` row
+(`{state: idle|checking|updating|rolling_back|paused, job_id, step, started_at, finished_at,
+last_result, log_tail}`, log redacted) and one row per component
+(`{current_version, current_digest, available_version, available_digest, update_available,
+last_checked_at, health}`); the job ends `done` or `failed` with a `result` object per component
+(`{check_only, components: {<name>: {status, detail}}}` with status `updated`, `up-to-date`,
+`update-available`, `failed-rolled-back`, `skipped-bad`, `skipped-manual-pin`, `check-failed`,
+`not-deployed` or `failed`; the console shows each of them). Secrets never reach the job's argv,
+logs or results.
+
+The app tier rolls in this order: `app-host-blue`, `app-host-green`, `worker`, then
+`docker-guard`, `deployer` and `console` (same image). The console is a single instance: it is
+unavailable for the few seconds of its recreation (the app-hosts and deployed apps are not
+affected). A console or deployer that was **already unhealthy before the run** (not configured
+yet, for example) is recreated last, best effort, and never rolls the tier back.
+
 **Limits**
 
-- `postgres`, `redis` and `cloudflared` are never updated automatically (pinned third-party images,
-  restarting them interrupts service). Update them by hand: change the tag in
-  `docker-compose.yml`, then `docker compose pull postgres redis cloudflared && docker compose up -d
-postgres redis cloudflared` (a short interruption; a Postgres **major** upgrade needs a dump and
-  restore).
-- A change to the `proxy` service definition in `docker-compose.yml` recreates Caddy: a sub-second
-  gap for new connections (logged as a warning). A change to `docker/caddy/Caddyfile` alone is
-  applied with a graceful `caddy reload` (no gap).
+- A change to `docker/caddy/Caddyfile` alone is applied with a graceful `caddy reload` of both
+  proxies over their admin sockets (no gap); a change to a proxy's compose definition recreates
+  `proxy` then `proxy-2`, each re-attached to the deployed apps' networks before the other one is
+  touched.
 - Rollback covers the image. A bad `.env` or compose change with the same image is not reverted
   (the script stops and logs it).
 - The proxy must be running for the rolling update to be seamless; a request that waits more than
@@ -457,7 +762,7 @@ The Platform page has an **Updates** section, and the header shows a badge (and 
 - **Update everything now** and the per-component **Update** button enqueue `platform_update` with `{"components": [...]}`. Both need a passkey step-up and a confirmation that explains the zero-downtime rollout and the automatic rollback.
 - When the updater is **paused** (for example after repeated failures), the button becomes **Update anyway…**: a second confirmation (checkbox + typing `UPDATE ANYWAY`) sends `override_pause: true` for that run only.
 - Buttons are disabled while a `platform_update` job is queued or running, and the server refuses a second one (`409 update_in_progress`).
-- **Live progress** (polled every 2.5 s while busy): updater state, current step, elapsed time, the log tail, then the per-component result (updated / up to date / failed and rolled back / skipped bad image).
+- **Live progress** (polled every 2.5 s while busy): updater state, current step, elapsed time, the log tail, then the per-component result (updated with the `from → to` versions, up to date, update available, failed and rolled back, skipped because the image failed before, skipped because it is pinned by hand, check failed, not deployed, failed).
 - **History** of past update jobs with details. Every trigger is audited (`platform.update_check`, `platform.update`).
 
 ### Security model of the console
@@ -472,20 +777,12 @@ The Platform page has an **Updates** section, and the header shows a badge (and 
 
 ### Setup
 
-1. **Cloudflare Zero Trust** → Access → Applications → _Add an application_ → _Self-hosted_:
-   - Application domain: your console hostname (for example `console.example.com`).
-   - Policy: _Allow_, include **Emails** = the administrators' addresses (keep it to named emails, not a whole domain).
-   - Session duration: 24 hours or less.
-   - Copy the **Application Audience (AUD) Tag** into `CF_ACCESS_AUD`, and your team domain (`<team>.cloudflareaccess.com`) into `CF_ACCESS_TEAM_DOMAIN`.
-2. **Tunnel**: add a public hostname `console.example.com` → `http://proxy:8080` to the existing Cloudflare Tunnel (the proxy routes `CONSOLE_HOSTNAME` to the console). Never publish the console without the Access application in front of it.
-3. Set `CONSOLE_HOSTNAME` and `PLATFORM_BASE_DOMAIN` in `.env`, then `docker compose up -d console`.
-4. Create the first administrator and open the printed one-time link (valid 15 minutes, for that email only) to register a passkey:
-
-   ```bash
-   docker compose exec console node dist/console/cli/bootstrap.js --email you@example.com --name "Your Name"
-   ```
-
-   Register a second passkey (a hardware key or another device) from Settings as a backup. Further administrators are invited from Settings.
+Steps 3, 5 and 8 of the [First-time setup checklist](#first-time-setup-checklist): the tunnel
+hostname `CONSOLE_HOSTNAME` → `http://proxy:8080`, the Access application (`CF_ACCESS_AUD`,
+`CF_ACCESS_TEAM_DOMAIN`) and the bootstrap of the first administrator. Further administrators are
+invited from Settings. The console gets only what it needs from `.env` (its database and Redis
+URLs, `TOKEN_ENCRYPTION_KEYS`, the Access settings): never the PostgreSQL superuser, replication
+or `platform_admin` passwords.
 
 Local development: `npm run console:dev` with `NODE_ENV=development`, `CONSOLE_DEV_INSECURE_NO_ACCESS=1`, `CONSOLE_DEV_ACCESS_EMAIL=you@example.com` and `CONSOLE_DEV_ORIGIN=http://localhost:3100` (all three are refused when `NODE_ENV=production`), and `npm run build:console-web` for the front-end.
 
@@ -504,7 +801,7 @@ deployer ──poll every DEPLOYER_POLL_SECONDS──► api.github.com (read-on
    │  new commit on the branch ─► tarball ─► docker build (BuildKit, no pull of the app's base
    │                                         image unless absent, no host mounts, no network mode)
    │  start <slug>-green next to <slug>-blue on appnet-<slug> ─► health check (2 × HTTP < 500)
-   │  rewrite /etc/caddy-apps/apps.caddy + POST /load (Caddy admin API over a unix socket)
+   │  rewrite /etc/caddy-apps/apps.caddy + POST /load to BOTH proxies (admin API, unix sockets)
    └─ drain 10 s, stop the old colour, keep the last DEPLOYER_KEEP_IMAGES images (rollback)
 Cloudflare Tunnel ─► proxy:8080 ─► Host <slug>.<PLATFORM_BASE_DOMAIN> ─► appharbor-app-<slug>-<colour>:<port>
 ```
@@ -524,11 +821,10 @@ and no deploy happens until it is replaced. There are no webhooks: the deployer 
 
 - `.env`: `PLATFORM_BASE_DOMAIN=apps.example.com` (apps default to `<slug>.apps.example.com`;
   a custom hostname per app is possible) and `CONSOLE_HOSTNAME=console.example.com`.
-- Cloudflare Zero Trust → Tunnels → your tunnel → _Public hostnames_: add
-  `*.apps.example.com` → `http://proxy:8080` and `console.example.com` → `http://proxy:8080`
-  (next to the existing app-host hostname). DNS: a proxied CNAME `*.apps` →
-  `<tunnel-id>.cfargotunnel.com` (the dashboard creates it for non-wildcard names only; add the
-  wildcard record by hand). TLS ends at Cloudflare; the apps see `X-Forwarded-Proto: https`.
+- Tunnel public hostnames and the wildcard DNS record: steps 3 and 4 of the
+  [First-time setup checklist](#first-time-setup-checklist). TLS ends at Cloudflare; the apps see
+  `X-Forwarded-Proto: https`. Both proxies serve every app (they import the same generated file
+  and the deployer reloads both).
 - Unknown hostnames get a 404 from the proxy, an app without a healthy container a 503.
 
 ### 3. Add an app
@@ -591,31 +887,30 @@ console; runtime logs (last 500 lines, redacted) are refreshed every 15 s.
   a container escape through a kernel or runtime bug would reach the host, so keep the kernel and
   Docker updated. The guard is a filter, not a sandbox.
 - Each app has its own network (`appnet-<slug>`, a /26 of `APPS_NETWORK_POOL`): apps cannot
-  reach each other, the console, the app-host, the platform database or the deployer. Postgres
-  and Redis join each network that needs them under the aliases `pg` / `redis` (labels
-  `appharbor.attach-aliases`). The proxy joins every app network and **aborts any request coming
-  from `APPS_NETWORK_POOL`**, so an app cannot use it to reach another app or the console.
+  reach each other, the console, the app-host, the database nodes, etcd, the Sentinels or the
+  deployer. Both HAProxy instances join each network that needs them under the aliases `pg` /
+  `redis` (label `appharbor.attach-aliases`). Both proxies join every app network and **abort any
+  request coming from `APPS_NETWORK_POOL`**, so an app cannot use them to reach another app or the
+  console. The deployer re-checks these attachments every 15 s (and the updater re-attaches a
+  recreated proxy / HAProxy at once).
 - Per-app Postgres role and database (`app_<slug>`, owner of its database, `CONNECT` revoked from
-  PUBLIC, member of the `appharbor_apps` group). Restrict the group in `pg_hba.conf` **before**
-  the generic rules:
+  PUBLIC, member of the `appharbor_apps` group), created through `pg:5432` with `platform_admin`.
+  The Patroni configuration (`docker/patroni/entrypoint.sh`) puts these rules **before** the
+  generic ones, so an app role can only open its own database:
 
   ```
   host  sameuser  +appharbor_apps  all  scram-sha-256
   host  all       +appharbor_apps  all  reject
   ```
 
-  The deployer logs a warning while the platform database still accepts connections from PUBLIC.
-
 - Per-app Redis ACL user `app_<slug>` limited to keys `app:<slug>:*` and to non-admin commands,
   applied on every node of `REDIS_NODES`.
-- **Host firewall (manual, recommended)**: drop traffic from the app pool to the host and to the
-  cloud metadata service, e.g. with nftables/iptables in the `DOCKER-USER` chain:
-
-  ```bash
-  iptables -I DOCKER-USER -s 10.213.0.0/16 -d 169.254.169.254 -j DROP
-  iptables -I DOCKER-USER -s 10.213.0.0/16 -d <host private IP>/32 -j DROP
-  iptables -I INPUT -s 10.213.0.0/16 -j DROP   # services listening on the host itself
-  ```
+- **Host firewall** (installed by `install-autoupdate.sh`, or alone with
+  `sudo scripts/install-host-security.sh`; `--status`, `--uninstall`): an iptables chain
+  `APPHARBOR-HOSTSEC`, jumped to first from `INPUT` and `DOCKER-USER`, drops new connections from
+  `APPS_NETWORK_POOL` to any address of the host (sshd, Docker bridge gateways, anything listening
+  on the host) and to `169.254.0.0/16` (cloud metadata service). Apps keep internet egress.
+  `appharbor-host-security.service` re-applies it at boot and whenever Docker (re)starts.
 
 - `GITHUB_API_BASE` cannot be changed when `NODE_ENV=production` (it exists for tests only).
 
@@ -623,9 +918,10 @@ console; runtime logs (last 500 lines, redacted) are refreshed every 15 s.
 
 `deployer` and `docker-guard` are part of the platform image and are updated by
 `scripts/auto-update.sh` like the other services (component `deployer` of a `platform_update`
-job: the script recreates `docker-guard` then `deployer`; running app containers are not
-touched, an interrupted build is requeued). The proxy is reloaded with `caddy_reload` (the
-Caddyfile imports the deployer's `apps.caddy`, so the apps keep their routes).
+job: the script recreates `docker-guard` then `deployer`, after the app-hosts and the worker;
+running app containers are not touched, an interrupted build is requeued). The proxies are
+reloaded with `caddy_reload` over their admin sockets (the Caddyfile imports the deployer's
+`apps.caddy`, so the apps keep their routes).
 
 ---
 
@@ -693,45 +989,125 @@ Note: systemd treats `-` in a slice name as nesting, so the slice lives at
 
 ## Backups and restore
 
-Backups are run by the host's backup system; this repo creates no backup service. Include:
+PostgreSQL is backed up by **pgBackRest** from inside the cluster (`scripts/pg-backup.sh`):
 
-| What                   | Path                                                                                                                            |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| Postgres data          | volume `shopify-app-host_pgdata` → `/var/lib/docker/volumes/shopify-app-host_pgdata/_data`                                      |
-| Redis AOF + RDB        | volume `shopify-app-host_redisdata` → `/var/lib/docker/volumes/shopify-app-host_redisdata/_data` (`appendonlydir/`, `dump.rdb`) |
-| Secrets                | `.env` (**includes `TOKEN_ENCRYPTION_KEYS`: without it stored tokens are unreadable**)                                          |
-| App configs and fronts | `apps/`                                                                                                                         |
-
-The `budget` volume is regenerated and needs no backup.
-
-**Consistency.** Copying a live Postgres data directory is only consistent with an atomic
-filesystem snapshot (LVM/ZFS/btrfs/block-volume snapshot) or with the stack stopped. The safest
-option is a nightly logical dump that the file backup picks up:
-
-```bash
-docker compose exec -T postgres pg_dump -U apphost -Fc apphost > backups/apphost-$(date +%F).dump
-```
-
-Redis `dump.rdb` is written atomically, so a file copy is always consistent. Usage counters are
-also consolidated into Postgres every 15 minutes, so at worst ~15 minutes of counts depend on Redis.
-
-**Restore Postgres from a dump**
+- continuous WAL archiving from the leader (`archive_timeout` 5 min) + a daily backup
+  (`apphost-backup.timer`, 03:17 by default): **full** on `BACKUP_FULL_DAY` (Sunday) or when none
+  exists, **differential** otherwise. `BACKUP_RETENTION_FULL` full backups are kept (default 2) and
+  older backups and WAL are expired automatically. Point-in-time recovery to any moment covered;
+- the repository (volume `<project>_pgbackrest`) is **encrypted** (aes-256-cbc, passphrase
+  `BACKUP_CIPHER_PASS`) and compressed (zstd). **Keep a copy of `BACKUP_CIPHER_PASS` and
+  `TOKEN_ENCRYPTION_KEYS` off the host**: without them the backups / stored tokens are unreadable;
+- optional **off-site copy**: set `BACKUP_S3_*` in `.env` and the encrypted repository is
+  synchronised to an S3-compatible bucket after each backup (rclone in a one-shot hardened
+  container; the passphrase never leaves the host). Use a key limited to that bucket and turn on
+  versioning / object lock (a sync mirrors expirations);
+- the console can start a backup (`platform_backup` job); the `backup` row of `platform_status`
+  shows the last backup, its size, the oldest restore point, the off-site copy and the last restore
+  test.
 
 ```bash
-sudo touch .update-state/paused && docker compose stop app-host-blue app-host-green worker cloudflared
+sudo scripts/pg-backup.sh backup                  # now (full|diff|incr with --type)
 ```
 
 ```bash
-docker compose exec -T postgres pg_restore -U apphost -d apphost --clean --if-exists < backups/apphost-YYYY-MM-DD.dump
+sudo scripts/pg-backup.sh info                    # backups and restore window
+```
+
+**Test the backups** (no impact on the running cluster): restores the latest backup and all WAL
+into a throwaway container with no network, starts it, dumps every database (reads every row),
+checks `schema_migrations` (plus `RESTORE_TEST_SQL` if set), then deletes it.
+
+```bash
+sudo scripts/pg-backup.sh restore-test            # or --time '2026-12-08 14:00:00+00'
+```
+
+**Disaster restore** (replaces the cluster's data; DOWNTIME while it runs: measured 34 s in total,
+~11 s of database unavailability for a 50 MB cluster, the apps reconnected by themselves):
+
+```bash
+sudo scripts/pg-backup.sh restore --yes                                    # latest state
 ```
 
 ```bash
-docker compose up -d && sudo rm -f .update-state/paused
+sudo scripts/pg-backup.sh restore --time '2026-12-08 14:00:00+00' --yes    # point in time
 ```
 
-**Full restore from volume backups**: `docker compose down` (without `-v`), restore the files into
-the volume paths above keeping ownership (Postgres files belong to uid 70 in the alpine image,
-Redis to uid 999), restore `.env` and `apps/`, then `docker compose up -d`.
+It stops both nodes, clears the cluster state in etcd, restores into `pg-1`'s volume (the
+previous data directory is kept as `pg16.before-restore-<timestamp>`), starts `pg-1` as the
+leader, rebuilds `pg-2` from it and takes a new full backup (new timeline).
+
+**Restore on a new VM**: install the stack (same `.env`, including `BACKUP_CIPHER_PASS`), copy the
+repository into the `pgbackrest` volume (or `rclone sync` it back from S3), `docker compose up -d`,
+then `scripts/pg-backup.sh restore --yes`.
+
+**Also back up** (host backup system): `.env` (all secrets) and `apps/`. Redis holds usage
+counters (AOF + RDB on both nodes); they are consolidated into PostgreSQL every 15 minutes, so at
+worst ~15 minutes of counts depend on Redis. The `budget` volume is regenerated and needs no
+backup.
+---
+
+## PostgreSQL major upgrades
+
+Never automatic. Started by hand or from the console (`platform_pg_major_upgrade` job with
+`{"target_major": "17"}`):
+
+```bash
+sudo scripts/pg-major-upgrade.sh --to 17 --yes
+```
+
+1. full backup of the current cluster (abort if it fails);
+2. build `apphost-patroni:17` on `postgres:17-bookworm` (digest-pinned);
+3. cluster read-only, client sessions ended (**downtime for writes starts**);
+4. logical dump of roles (with password hashes) and every database, exact row counts recorded;
+5. both nodes stopped, `PG_MAJOR=17` written to `.env` (copy kept as `.env.before-pg17`), `pg-1`
+   bootstraps a new cluster in a `pg17` data directory next to the untouched `pg16`, refusing
+   client connections;
+6. restore, row counts compared table by table, `ANALYZE`;
+7. `pg-1` opened to clients, `pg-2` rebuilt as a synchronous replica, first full backup of the new
+   stanza (`apphost-pg17`).
+
+Any failure rolls back automatically: the old nodes start again on their untouched `pg16`
+directories and the cluster is made writable. The old data, its backups and the dump are kept
+until `sudo scripts/pg-major-upgrade.sh --cleanup-old 16 --yes`.
+
+**Downtime: yes.** Measured 16 → 17 with a 50 MB database at 150 requests/s: 62 s in total,
+requests needing the database failed for ~8 s (reads keep working until step 4; `/healthz` and
+everything that does not touch the database were unaffected). It grows with the database size
+(about 1 min per GB on the reference VM). A failure injected at the dump step rolled back with no
+failed request.
+
+---
+
+## Platform integration (deployer, console)
+
+For services that join the stack (the deployer and the console) and the apps they deploy:
+
+| What                         | Value                                                                                                                                                                                             |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| PostgreSQL primary           | `pg:5432` (HAProxy). `DATABASE_URL=postgres://<user>:<pw>@pg:5432/<db>`                                                                                                                           |
+| PostgreSQL read-only replica | `pg-replica:5433`                                                                                                                                                                                 |
+| Redis master                 | `redis:6379`. `REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0`                                                                                                                                 |
+| Redis nodes (ACL management) | `REDIS_NODES=redis:6381,redis:6382` (each node directly, through HAProxy)                                                                                                                         |
+| Networks                     | join `<project>_platform` (where HAProxy publishes the aliases `pg`, `pg-replica`, `redis`)                                                                                                       |
+| Per-app networks             | the deployer attaches `haproxy-1/2` (label `appharbor.attach-aliases: 'pg,redis'`) and `proxy` / `proxy-2` (labels `appharbor.role=proxy`, `appharbor.attachable`)                                |
+| Proxy admin                  | `DEPLOYER_CADDY_ADMIN_SOCKETS=/run/caddy-admin/proxy-1.sock,/run/caddy-admin/proxy-2.sock`                                                                                                        |
+| Budget                       | `/run/budget/budget.env` (volume `budget`): `APPS_MEM_BUDGET_MB`, `REDIS_NODES` (they win over the environment), heaps of every Node service including the console, the deployer and docker-guard |
+
+**Per-app databases.** The role `platform_admin` (LOGIN CREATEDB CREATEROLE, not superuser,
+password `PG_PLATFORM_ADMIN_PASSWORD`) holds the NOLOGIN group role `appharbor_apps` WITH ADMIN
+OPTION. Create each app's role `IN ROLE appharbor_apps` and its database owned by it. `pg_hba`
+lets a member of `appharbor_apps` connect **only to the database of the same name**
+(`host sameuser +appharbor_apps all scram-sha-256`, then `reject`), before the generic rules.
+
+**Per-app Redis users.** Use the default user (`REDIS_PASSWORD`, full rights) on **every** node of
+`REDIS_NODES`: `ACL SETUSER app_<slug> ...` then `ACL SAVE` (ACLs are not replicated). They are
+persisted in `/data/users.acl` on each node's volume and survive restarts and failovers; a node
+that was down when a user was created copies the missing users from its peer when it starts.
+
+**Updates.** `DEPLOYER_SERVICES` (marked block at the top of `scripts/auto-update.sh`) lists the
+services of the `deployer` component; services on `APP_IMAGE` roll with the app tier, the others
+are pulled and recreated one at a time, with rollback to the previous image if unhealthy.
 
 ---
 
@@ -761,9 +1137,12 @@ all keys decrypt, the ciphertext records its key id):
 `scripts/auto-update.sh --force`. Session tokens, webhooks and proxy signatures signed with
 the old secret stop validating immediately; existing offline tokens remain valid.
 
-**Postgres / Redis passwords**: change them in the database (`ALTER USER apphost PASSWORD ...` /
-Redis config) and `.env`, then `docker compose up -d --force-recreate` (recreates everything: a
-short downtime).
+**PostgreSQL / Redis passwords**: change the role's password on the leader
+(`docker compose exec -u postgres pg-1 psql -h /var/run/postgresql -c "ALTER ROLE apphost PASSWORD '...'"`)
+or the Redis user on both nodes (`ACL SETUSER` + `ACL SAVE`), update `.env`, then
+`scripts/auto-update.sh --force` (rolling restart of the clients). Patroni's internal passwords
+(`PG_SUPERUSER_PASSWORD`, `PG_REPLICATION_PASSWORD`, `PG_REWIND_PASSWORD`) are applied by Patroni
+on restart: change them in `.env` and recreate `pg-2`, switch over, then recreate `pg-1`.
 
 ---
 
@@ -781,10 +1160,19 @@ short downtime).
   Body size limit (`MAX_BODY_BYTES`). Per-batch and per-event caps on usage ingestion.
 - Security headers on every response (`nosniff`, HSTS, Referrer-Policy, restrictive CSP on
   non-HTML). **CORS is closed** (no `Access-Control-*` header anywhere; the front is same-origin).
-- Containers: no published ports, internal-only backend network, app and proxy containers read-only
-  root FS, all capabilities dropped, `no-new-privileges`, non-root user. Caddy's admin API listens
-  only on a unix socket shared with the deployer (no TCP admin endpoint; used for graceful
-  reloads). Deployed apps: see [Security of the deployer](#security-of-the-deployer).
+- Containers: no published ports; data services on internal-only networks (`backend`, `dcs`,
+  `platform`); only the edge services (cloudflared, the proxies, app-host, worker, console), the
+  deployer (`deployer-egress`, GitHub) and the off-site backup copy reach the internet; each
+  deployed app sits on its own `appnet-<slug>`; read-only root FS where the software allows it,
+  all capabilities dropped, `no-new-privileges`, non-root users; third-party images pinned by
+  digest. Each Caddy's admin API listens only on a unix socket shared with the deployer (no TCP
+  admin endpoint). Deployed apps: see [Security of the deployer](#security-of-the-deployer).
+- Least privilege in the databases: the app uses `apphost` (owner of its database only); the
+  deployer uses `platform_admin` (no superuser); deployed apps can only reach their own database
+  and their own Redis keys; HAProxy checks Redis with a user that may only run `PING` / `INFO`.
+- Updates: the app image must carry a cosign signature from this repository's CI workflow;
+  scripts never put a secret in argv or logs (log lines are redacted before they reach the
+  journal or the console), backups are encrypted before they leave the database container.
 - GDPR: the host stores **no customer-level personal data** (only shop-level aggregates), so
   `customers/data_request` / `customers/redact` are recorded and answered "no data held";
   `shop/redact` purges the shop's rows and Redis keys. Payloads are minimised to identifiers once
@@ -847,6 +1235,11 @@ Local run: `docker compose -f docker-compose.test.yml up -d`, set `DATABASE_URL`
 | Redis refuses writes (OOM)      | `noeviction` reached `maxmemory`: raise the memory percent; counters are never evicted by design                                                                     |
 | 502 from the tunnel             | is the tunnel's service `http://proxy:8080`? `docker compose ps proxy app-host-blue app-host-green`; `docker compose logs proxy`                                     |
 | Updates not applied             | `journalctl -u apphost-autoupdate`; "marked bad" = a rollout failed and was rolled back (see `.update-state/bad-images`); `.update-state/paused` exists?             |
+| Database errors after a crash   | `docker compose exec pg-1 patronictl list` (one Leader, one Sync Standby?); `docker compose logs pg-1 pg-2 haproxy-1`                                                |
+| Redis writes refused `READONLY` | a client talks to a replica directly: use `redis:6379`; `docker compose exec sentinel-1 redis-cli -p 26379 sentinel get-master-addr-by-name apphost`                 |
+| Backup failed                   | `sudo scripts/pg-backup.sh info`; `journalctl -u apphost-backup`; WAL archiving errors in `docker compose logs pg-1 pg-2 \| grep archive`                            |
+| Console update job stays queued | `systemctl status apphost-jobs.timer`; `journalctl -u apphost-jobs`; paused updates refuse jobs without `override_pause`                                             |
+| "single-node layout" warning    | the stack still runs `postgres` / `redis`: run `scripts/migrate-to-ha.sh` ([migration](#migrating-from-the-single-node-layout))                                      |
 | `docker pull` denied (GHCR)     | the package is private: `sudo docker login ghcr.io` with a PAT that has `read:packages`, or make the package public                                                  |
 
 ---

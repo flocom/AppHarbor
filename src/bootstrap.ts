@@ -13,8 +13,14 @@ export async function createContext(overrides: Partial<Ctx> = {}): Promise<Ctx> 
   const { db, pool } =
     overrides.db && overrides.pool
       ? { db: overrides.db, pool: overrides.pool }
-      : createDb(env.DATABASE_URL, env.PG_POOL_MAX);
-  const redis = overrides.redis ?? createRedis(env.REDIS_URL);
+      : createDb(env.DATABASE_URL, env.PG_POOL_MAX, {
+          onRetry: (info) => logger.warn(info, 'postgres unavailable, retrying (failover?)'),
+        });
+  const redis =
+    overrides.redis ??
+    createRedis(env.REDIS_URL, {
+      onReconnect: (info) => logger.warn(info, 'redis connection lost, reconnecting'),
+    });
   const registry = overrides.registry ?? new AppRegistry(resolve(env.APPS_DIR));
   return {
     env,

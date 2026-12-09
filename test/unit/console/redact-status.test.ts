@@ -144,6 +144,41 @@ describe('alerts', () => {
     expect(codes({ ...ok, backupState: { last_success_at: old } })).toEqual(['backup_stale']);
     expect(lastBackupAt({ last_backup_at: old })?.toISOString()).toBe(old);
   });
+  it('reads the backup row published by scripts/pg-backup.sh', () => {
+    const okAt = '2026-12-08T03:20:00.000Z';
+    const repoAt = '2026-12-08T03:19:40.000Z';
+    // Successful run.
+    expect(
+      lastBackupAt({
+        state: 'ok',
+        finished_at: okAt,
+        last_success_at: okAt,
+        repository: { last_backup_at: repoAt, backups_count: 3 },
+      })?.toISOString(),
+    ).toBe(okAt);
+    // A later FAILED run (merged into the row) must not count as a backup.
+    const failedAt = '2026-12-09T03:20:00.000Z';
+    expect(
+      lastBackupAt({
+        state: 'failed',
+        finished_at: failedAt,
+        last_success_at: okAt,
+        last_error: 'pgbackrest backup failed',
+        repository: { last_backup_at: repoAt },
+      })?.toISOString(),
+    ).toBe(okAt);
+    // Row written before last_success_at existed: the repository summary is the truth.
+    expect(
+      lastBackupAt({
+        state: 'failed',
+        finished_at: failedAt,
+        repository: { last_backup_at: repoAt },
+      })?.toISOString(),
+    ).toBe(repoAt);
+    expect(lastBackupAt({ state: 'failed', finished_at: failedAt })).toBeNull();
+    expect(lastBackupAt({ state: 'running', started_at: failedAt })).toBeNull();
+    expect(lastBackupAt({ state: 'ok', finished_at: okAt })?.toISOString()).toBe(okAt);
+  });
   it('raises GitHub token problems', () => {
     expect(codes({ ...ok, github: { configured: false, valid: null, expiresAt: null } })).toEqual([
       'github_token_missing',

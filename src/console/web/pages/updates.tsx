@@ -45,7 +45,17 @@ interface Updater {
 }
 interface ComponentResult {
   component: string;
-  outcome: 'updated' | 'up_to_date' | 'failed_rolled_back' | 'skipped_bad_image' | 'failed' | 'unknown';
+  outcome:
+    | 'updated'
+    | 'up_to_date'
+    | 'update_available'
+    | 'failed_rolled_back'
+    | 'skipped_bad_image'
+    | 'skipped_manual_pin'
+    | 'check_failed'
+    | 'not_deployed'
+    | 'failed'
+    | 'unknown';
   from: string | null;
   to: string | null;
   message: string | null;
@@ -77,8 +87,12 @@ const STATE_LABEL: Record<Updater['state'], [string, Tone]> = {
 const OUTCOME: Record<ComponentResult['outcome'], [string, Tone]> = {
   updated: ['updated', 'ok'],
   up_to_date: ['up to date', 'muted'],
+  update_available: ['update available', 'info'],
   failed_rolled_back: ['failed, rolled back', 'bad'],
-  skipped_bad_image: ['skipped: bad image', 'warn'],
+  skipped_bad_image: ['skipped: image failed before', 'warn'],
+  skipped_manual_pin: ['skipped: pinned manually', 'muted'],
+  check_failed: ['check failed', 'warn'],
+  not_deployed: ['not deployed', 'muted'],
   failed: ['failed', 'bad'],
   unknown: ['unknown', 'muted'],
 };
