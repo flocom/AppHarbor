@@ -1,0 +1,910 @@
+# shellcheck shell=bash disable=SC2034,SC2119,SC2120
+# Platform (data / edge services) part of scripts/auto-update.sh: image pins, update checks,
+# zero-downtime rolling procedures, the platform_status / platform_jobs bridge with the console.
+# Sourced by auto-update.sh (needs its dc, log, warn, err, wait_healthy, container_of, ...).
+#
+# Components (console names) and the services they cover:
+#   etcd        etcd                                 ETCD_IMAGE         new patch releases (tags)
+#   haproxy     haproxy-1 haproxy-2                  HAPROXY_IMAGE      floating tag 3.2-alpine
+#   redis       redis-1 redis-2 sentinel-1..3        REDIS_IMAGE        floating tag 7-alpine
+#   postgres    pg-1 pg-2                            PG_BASE_IMAGE      floating tag 16-bookworm
+#   proxy       proxy proxy-2 (Caddy)                CADDY_IMAGE        floating tag 2-alpine
+#   cloudflared cloudflared-1 cloudflared-2          CLOUDFLARED_IMAGE  newest release (tags)
+# A floating tag never crosses a major version (16-bookworm stays on PostgreSQL 16, 7-alpine on
+# Redis 7, ...); the tag-based ones only accept releases of the same major (etcd: same minor).
+# A PostgreSQL MAJOR upgrade is never automatic (scripts/pg-major-upgrade.sh).
+#
+# Pins: `repo:tag@sha256:digest`, defaults in docker-compose.yml, overridden by the block below
+# in the env file (written atomically, mode kept). A key set by the operator OUTSIDE the block is
+# a manual pin: that component is reported but never updated automatically.
+
+PIN_BEGIN='# >>> image pins managed by scripts/auto-update.sh (do not edit inside) >>>'
+PIN_END='# <<< image pins managed by scripts/auto-update.sh <<<'
+
+PLATFORM_COMPONENTS=(etcd haproxy redis postgres proxy cloudflared)
+declare -A COMP_SERVICES=(
+  [etcd]='etcd'
+  [haproxy]='haproxy-1 haproxy-2'
+  [redis]='redis-1 redis-2 sentinel-1 sentinel-2 sentinel-3'
+  [postgres]='pg-1 pg-2'
+  [proxy]='proxy proxy-2'
+  [cloudflared]='cloudflared-1 cloudflared-2'
+)
+declare -A COMP_VAR=(
+  [etcd]=ETCD_IMAGE [haproxy]=HAPROXY_IMAGE [redis]=REDIS_IMAGE
+  [postgres]=PG_BASE_IMAGE [proxy]=CADDY_IMAGE [cloudflared]=CLOUDFLARED_IMAGE
+)
+declare -A COMP_TRACK=(
+  [etcd]=patch [haproxy]=float [redis]=float [postgres]=float [proxy]=float [cloudflared]=newest
+)
+declare -A COMP_VERSION_ENV=(
+  [haproxy]=HAPROXY_VERSION [redis]=REDIS_VERSION [postgres]=PG_VERSION [proxy]=CADDY_VERSION
+)
+# Image services of the app tier (APP_IMAGE, or their own image for deployer/console).
+APP_COMPONENTS=(app-host worker deployer console)
+declare -A APP_SERVICES=([app-host]='app-host-blue app-host-green' [worker]='worker' [deployer]='deployer' [console]='console')
+ALL_COMPONENTS=("${APP_COMPONENTS[@]}" "${PLATFORM_COMPONENTS[@]}")
+
+# ---------------------------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------------------------
+json_str() {
+  local s
+  s=$(printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037')
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\r'/}
+  s=${s//$'\t'/\\t}
+  printf '"%s"' "$s"
+}
+json_bool() { if [[ $1 == 1 || $1 == true ]]; then printf true; else printf false; fi; }
+
+ref_repo() { image_repo "$1"; }
+ref_tag() {
+  local r=${1%%@*} last
+  last=${r##*/}
+  if [[ $last == *:* ]]; then printf '%s' "${last##*:}"; else printf latest; fi
+}
+ref_digest() { [[ $1 == *@sha256:* ]] && printf '%s' "sha256:${1##*@sha256:}"; }
+
+# Docker Hub official images are also served by mirror.gcr.io (used when Docker Hub rate-limits).
+mirror_ref() {
+  local ref=$1 repo
+  [[ ${UPDATE_REGISTRY_MIRROR-mirror.gcr.io} ]] || return 1
+  repo=$(ref_repo "$ref")
+  case $repo in
+    */*/*) return 1 ;; # explicit registry (quay.io/..., ghcr.io/...): no mirror
+    */*) printf '%s/%s' "${UPDATE_REGISTRY_MIRROR-mirror.gcr.io}" "${ref}" ;;
+    *) printf '%s/library/%s' "${UPDATE_REGISTRY_MIRROR-mirror.gcr.io}" "${ref}" ;;
+  esac
+}
+
+# remote_digest REF -> sha256:... of the tag in the registry (no pull)
+remote_digest() {
+  local ref=${1%%@*} out m attempt
+  m=$(mirror_ref "$ref") || m=
+  # Registries rate-limit (Docker Hub answers 429): retry with backoff, alternating with the mirror.
+  for attempt in 1 2 3; do
+    out=$(timeout 60 docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}' 2>/dev/null) &&
+      [[ $out == sha256:* ]] && {
+      printf '%s' "$out"
+      return 0
+    }
+    if [[ -n $m ]]; then
+      out=$(timeout 60 docker buildx imagetools inspect "$m" --format '{{.Manifest.Digest}}' 2>/dev/null) &&
+        [[ $out == sha256:* ]] && {
+        printf '%s' "$out"
+        return 0
+      }
+    fi
+    ((attempt < 3)) && sleep $((attempt * 5))
+  done
+  return 1
+}
+
+# remote_env_value REF@digest VAR -> value of an ENV of the image config (version display)
+remote_env_value() {
+  local ref=$1 var=$2 out m
+  out=$(timeout 60 docker buildx imagetools inspect "$ref" --format '{{json .Image}}' 2>/dev/null) ||
+    { m=$(mirror_ref "$ref") && out=$(timeout 60 docker buildx imagetools inspect "$m" --format '{{json .Image}}' 2>/dev/null); } || return 1
+  grep -o "\"$var=[^\"]*\"" <<<"$out" | head -n 1 | sed "s/^\"$var=//; s/\"$//"
+}
+
+# registry_tags REPO -> one tag per line (Docker Hub, quay.io, ghcr.io; anonymous token auth)
+registry_tags() {
+  local repo=$1 host path token url hdr
+  case $repo in
+    */*/*) host=${repo%%/*} path=${repo#*/} ;;
+    */*) host=registry-1.docker.io path=$repo ;;
+    *) host=registry-1.docker.io path=library/$repo ;;
+  esac
+  hdr=$(curl -fsS -m 20 -o /dev/null -D - "https://$host/v2/" 2>/dev/null || curl -sS -m 20 -o /dev/null -D - "https://$host/v2/" 2>/dev/null)
+  if [[ $hdr =~ [Ww]ww-[Aa]uthenticate:\ Bearer\ realm=\"([^\"]+)\"(,service=\"([^\"]+)\")? ]]; then
+    local realm=${BASH_REMATCH[1]} service=${BASH_REMATCH[3]}
+    token=$(curl -fsS -m 20 -G "$realm" --data-urlencode "service=$service" --data-urlencode "scope=repository:$path:pull" 2>/dev/null |
+      grep -o '"\(token\|access_token\)":"[^"]*"' | head -n 1 | sed 's/^"[a-z_]*":"//; s/"$//')
+  fi
+  # Registries page the list (quay.io: 100 tags per page) and announce the next page in a
+  # `Link: <...>; rel="next"` header; follow it (bounded).
+  url="/v2/$path/tags/list?n=1000"
+  local attempt body page=0 hdrs
+  hdrs=$(mktemp) || return 0
+  while [[ -n $url ]] && ((page < 50)); do
+    page=$((page + 1))
+    body=
+    for attempt in 1 2 3; do
+      body=$(curl -fsS -m 60 -D "$hdrs" ${token:+-H "Authorization: Bearer $token"} "https://$host$url" 2>/dev/null) && break
+      body=
+      ((attempt < 3)) && sleep $((attempt * 5))
+    done
+    [[ -n $body ]] || break
+    grep -o '"tags":\[[^]]*\]' <<<"$body" | sed 's/^"tags":\[//; s/\]$//' | tr ',' '\n' | tr -d '"'
+    url=$(tr -d '\r' <"$hdrs" | sed -n 's/^[Ll]ink: *<\([^>]*\)>; *rel="next".*/\1/p' | tail -n 1)
+    [[ $url == /* ]] || url=
+  done
+  rm -f "$hdrs"
+}
+
+# newest_tag CURRENT_TAG SCOPE TAGS... -> highest tag of the same major (patch: same minor)
+newest_tag() {
+  local cur=$1 scope=$2 v prefix major minor best
+  shift 2
+  v=${cur#v}
+  prefix=${cur%%[0-9]*}
+  major=${v%%.*}
+  minor=$(cut -d. -f2 <<<"$v")
+  best=$(printf '%s\n' "$@" | grep -E "^${prefix}[0-9]+\.[0-9]+\.[0-9]+$" | while read -r t; do
+    local tv=${t#"$prefix"}
+    case $scope in
+      patch) [[ ${tv%%.*} == "$major" && $(cut -d. -f2 <<<"$tv") == "$minor" ]] && echo "$t" ;;
+      minor) [[ ${tv%%.*} == "$major" ]] && echo "$t" ;;
+      *) echo "$t" ;;
+    esac
+  done | sort -V | tail -n 1)
+  printf '%s' "${best:-$cur}"
+}
+
+# ---------------------------------------------------------------------------------------------
+# Effective configuration and pins
+# ---------------------------------------------------------------------------------------------
+CONFIG_JSON=
+config_json() {
+  [[ -n $CONFIG_JSON ]] || CONFIG_JSON=$(dc config --format json 2>/dev/null)
+  printf '%s' "$CONFIG_JSON"
+}
+config_reset() { CONFIG_JSON=; }
+service_exists() {
+  local all
+  all=$(dc config --services 2>/dev/null)
+  grep -qx -- "$1" <<<"$all"
+}
+
+# svc_config SERVICE KEY: a value from the service's own block of `docker compose config`
+# (the output also lists its dependencies, so the block is located first).
+svc_config() {
+  local svc=$1 key=$2
+  dc config "$svc" 2>/dev/null | awk -v s="  $svc:" -v k="$key" '
+    $0 == s { f = 1; next }
+    f && /^  [^ ]/ { exit }
+    f { line = $0; sub(/^ +/, "", line); if (index(line, k ": ") == 1) { print substr(line, length(k) + 3); exit } }' | tr -d "'\""
+}
+
+# Effective (interpolated) pin of a component, from `docker compose config`.
+current_pin() {
+  local comp=$1 svc
+  svc=${COMP_SERVICES[$comp]%% *}
+  if [[ $comp == postgres ]]; then svc_config "$svc" PG_BASE_IMAGE; else svc_config "$svc" image; fi
+}
+
+env_file_path() { printf '%s' "${APPHOST_ENV_FILE:-$REPO_DIR/.env}"; }
+
+# Is VAR set by the operator outside the managed block?
+pinned_manually() {
+  local var=$1 file inblock=0 line
+  file=$(env_file_path)
+  [[ -r $file ]] || return 1
+  while IFS= read -r line; do
+    [[ $line == "$PIN_BEGIN" ]] && inblock=1 && continue
+    [[ $line == "$PIN_END" ]] && inblock=0 && continue
+    ((inblock)) && continue
+    [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?$var= ]] && return 0
+  done <"$file"
+  return 1
+}
+
+# write_pin VAR VALUE: set VAR inside the managed block (created at the end of the file).
+write_pin() {
+  [[ $2 =~ ^[a-z0-9./:_-]+@sha256:[0-9a-f]{64}$ ]] || {
+    err "refusing to write an invalid pin for $1"
+    return 1
+  }
+  write_managed "$1" "$2"
+}
+
+# write_managed VAR VALUE: set VAR inside the managed block of the env file (atomic, keeps the
+# file mode). Callers validate VALUE.
+write_managed() {
+  local var=$1 val=$2 file tmp line inblock=0 done=0
+  file=$(env_file_path)
+  [[ $var =~ ^[A-Z][A-Z0-9_]*$ && $val != *$'\n'* ]] || return 1
+  tmp=$(mktemp "$file.XXXXXX")
+  chmod --reference="$file" "$tmp" 2>/dev/null || chmod 600 "$tmp"
+  {
+    if [[ -r $file ]]; then
+      while IFS= read -r line || [[ -n $line ]]; do
+        if [[ $line == "$PIN_BEGIN" ]]; then
+          inblock=1
+        elif [[ $line == "$PIN_END" ]]; then
+          ((done)) || printf '%s=%s\n' "$var" "$val"
+          done=1 inblock=0
+        elif ((inblock)) && [[ $line == "$var="* ]]; then
+          printf '%s=%s\n' "$var" "$val"
+          done=1
+          continue
+        fi
+        printf '%s\n' "$line"
+      done <"$file"
+    fi
+    if ((!done)); then
+      printf '%s\n%s=%s\n%s\n' "$PIN_BEGIN" "$var" "$val" "$PIN_END"
+    fi
+  } >"$tmp"
+  mv -f "$tmp" "$file"
+  config_reset
+}
+
+# ---------------------------------------------------------------------------------------------
+# Version checks
+# ---------------------------------------------------------------------------------------------
+declare -A CHK_CUR_REF CHK_CUR_DIGEST CHK_CUR_VER CHK_NEW_REF CHK_NEW_DIGEST CHK_NEW_VER CHK_AVAIL CHK_NOTE
+
+# running_version SERVICE COMPONENT -> version of the image the container runs
+running_version() {
+  local cid=$1 comp=$2 var envs
+  var=${COMP_VERSION_ENV[$comp]:-}
+  if [[ -n $var ]]; then
+    envs=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$cid" 2>/dev/null)
+    grep -m1 "^$var=" <<<"$envs" | cut -d= -f2-
+    return 0
+  fi
+  docker inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$cid" 2>/dev/null | grep -v '^<no value>$' || true
+}
+
+# check_component COMP: fills CHK_* (never changes anything)
+check_component() {
+  local comp=$1 pin repo tag digest cid new_tag new_digest var
+  pin=$(current_pin "$comp")
+  CHK_CUR_REF[$comp]=$pin
+  CHK_AVAIL[$comp]=0
+  CHK_NOTE[$comp]=
+  repo=$(ref_repo "$pin")
+  tag=$(ref_tag "$pin")
+  digest=$(ref_digest "$pin")
+  CHK_CUR_DIGEST[$comp]=$digest
+  cid=$(container_of "${COMP_SERVICES[$comp]%% *}")
+  CHK_CUR_VER[$comp]=$([[ -n $cid ]] && running_version "$cid" "$comp")
+  [[ -n ${CHK_CUR_VER[$comp]} ]] || CHK_CUR_VER[$comp]=$tag
+  if [[ -z $digest ]]; then
+    CHK_NOTE[$comp]="pin has no digest"
+  fi
+  case ${COMP_TRACK[$comp]} in
+    float)
+      new_tag=$tag
+      new_digest=$(remote_digest "$repo:$tag") || {
+        CHK_NOTE[$comp]="registry unreachable"
+        return 1
+      }
+      ;;
+    patch | minor | newest)
+      local tags
+      mapfile -t tags < <(registry_tags "$repo")
+      if ((${#tags[@]} == 0)); then
+        CHK_NOTE[$comp]="registry unreachable"
+        return 1
+      fi
+      new_tag=$(newest_tag "$tag" "${COMP_TRACK[$comp]}" "${tags[@]}")
+      if [[ $new_tag == "$tag" && -n $digest ]]; then
+        new_digest=$digest
+      else
+        new_digest=$(remote_digest "$repo:$new_tag") || {
+          CHK_NOTE[$comp]="registry unreachable"
+          return 1
+        }
+      fi
+      ;;
+  esac
+  # Belt and braces: never cross the PostgreSQL major automatically.
+  if [[ $comp == postgres && ${new_tag%%[!0-9]*} != "${tag%%[!0-9]*}" ]]; then
+    CHK_NOTE[$comp]="major change refused"
+    return 1
+  fi
+  CHK_NEW_REF[$comp]="$repo:$new_tag@$new_digest"
+  CHK_NEW_DIGEST[$comp]=$new_digest
+  if [[ $new_digest != "$digest" ]]; then
+    CHK_AVAIL[$comp]=1
+    var=${COMP_VERSION_ENV[$comp]:-}
+    CHK_NEW_VER[$comp]=$([[ -n $var ]] && remote_env_value "$repo:$new_tag@$new_digest" "$var")
+    [[ -n ${CHK_NEW_VER[$comp]} ]] || CHK_NEW_VER[$comp]=$new_tag
+  else
+    CHK_NEW_VER[$comp]=${CHK_CUR_VER[$comp]}
+  fi
+  if pinned_manually "${COMP_VAR[$comp]}"; then CHK_NOTE[$comp]="pinned manually in the env file"; fi
+  return 0
+}
+
+# check_app COMP: app-tier service images (APP_IMAGE unless the service has its own image)
+check_app() {
+  local comp=$1 svc ref cid cur new
+  svc=${APP_SERVICES[$comp]%% *}
+  CHK_AVAIL[$comp]=0
+  CHK_NOTE[$comp]=
+  if ! service_exists "$svc"; then
+    CHK_NOTE[$comp]="not deployed"
+    return 2
+  fi
+  ref=$(svc_config "$svc" image)
+  CHK_CUR_REF[$comp]=$ref
+  cid=$(container_of "$svc")
+  cur=$([[ -n $cid ]] && image_of_container "$cid")
+  CHK_CUR_DIGEST[$comp]=$cur
+  CHK_CUR_VER[$comp]=$([[ -n $cid ]] && docker inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$cid" 2>/dev/null | grep -v '^<no value>$')
+  if [[ ${UPDATE_SKIP_PULL:-0} == 1 || ${UPDATE_SOURCE:-registry} == git ]]; then
+    new=$(image_id "$ref")
+  else
+    new=$(remote_digest "$ref") || {
+      CHK_NOTE[$comp]="registry unreachable"
+      return 1
+    }
+  fi
+  CHK_NEW_REF[$comp]=$ref
+  CHK_NEW_DIGEST[$comp]=$new
+  CHK_NEW_VER[$comp]=$(ref_tag "$ref")
+  [[ -n $new && $new != "$cur" ]] && CHK_AVAIL[$comp]=1
+  return 0
+}
+
+component_health() {
+  local comp=$1 svc cid h worst=healthy n=0 services
+  if [[ -n ${APP_SERVICES[$comp]:-} ]]; then services=${APP_SERVICES[$comp]}; else services=${COMP_SERVICES[$comp]}; fi
+  for svc in $services; do
+    cid=$(container_of "$svc")
+    [[ -n $cid ]] || continue
+    n=$((n + 1))
+    h=$(docker inspect -f '{{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid" 2>/dev/null)
+    case $h in running/healthy | running/none) ;; running/starting) [[ $worst == healthy ]] && worst=starting ;; *) worst=unhealthy ;; esac
+  done
+  ((n > 0)) || worst=absent
+  printf '%s' "$worst"
+}
+
+# ---------------------------------------------------------------------------------------------
+# Database bridge (platform_status / platform_jobs) through the current primary, as the local
+# superuser over the unix socket (peer auth). SQL goes on stdin: nothing in argv, nothing logged.
+# ---------------------------------------------------------------------------------------------
+PG_LEADER=
+pg_leader() {
+  local n l
+  for n in pg-1 pg-2; do
+    [[ -n $(container_of "$n") ]] || continue
+    l=$(timeout 10 docker compose exec -T "$n" pgha leader </dev/null 2>/dev/null) && [[ $l == pg-[12] ]] && {
+      PG_LEADER=$l
+      return 0
+    }
+  done
+  return 1
+}
+
+# psql_leader [psql args] < SQL
+# The SQL is buffered so it can be replayed once on a fresh leader (cached leader demoted by a
+# switchover, container recreated).
+psql_leader() {
+  local sql attempt
+  sql=$(cat)
+  for attempt in 1 2; do
+    [[ -n ${PG_LEADER:-} ]] || pg_leader </dev/null || return 1
+    printf '%s\n' "$sql" | timeout "${PSQL_TIMEOUT:-20}" docker compose exec -T -u postgres "$PG_LEADER" \
+      psql -X -q -At -v ON_ERROR_STOP=1 -h /var/run/postgresql -d apphost "$@" 2>/dev/null && return 0
+    PG_LEADER=
+  done
+  # The statement failed (not the leader lookup): keep a leader for the caller's next command.
+  pg_leader </dev/null || true
+  return 1
+}
+
+dq_tag() { printf 'q%s' "$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"; }
+
+# status_put COMPONENT JSON_OBJECT: merge into platform_status (keys written by others survive)
+# While a restore / major upgrade rebuilds the database (flag file db-maintenance in the state
+# directory), nothing else may write to it: status updates are skipped.
+db_maintenance() { [[ -n ${STATE_DIR:-} && -e $STATE_DIR/db-maintenance ]]; }
+
+status_put() {
+  local comp=$1 json=$2 t
+  db_maintenance && [[ ${DB_MAINTENANCE_OWNER:-0} != 1 ]] && return 0
+  t=$(dq_tag)
+  [[ $json != *"\$$t\$"* ]] || return 1
+  psql_leader >/dev/null <<SQL
+SET log_statement = 'none';
+INSERT INTO platform_status (component, state, updated_at)
+VALUES (\$$t\$${comp}\$$t\$, \$$t\$${json}\$$t\$::jsonb, now())
+ON CONFLICT (component) DO UPDATE
+  SET state = platform_status.state || excluded.state, updated_at = now();
+SQL
+}
+
+publish_component() {
+  local comp=$1 checked=${2:-1} json
+  json="{\"current_version\":$(json_str "${CHK_CUR_VER[$comp]:-}"),\"current_digest\":$(json_str "${CHK_CUR_DIGEST[$comp]:-}"),\"current_ref\":$(json_str "${CHK_CUR_REF[$comp]:-}")"
+  if ((checked)); then
+    json+=",\"available_version\":$(json_str "${CHK_NEW_VER[$comp]:-}"),\"available_digest\":$(json_str "${CHK_NEW_DIGEST[$comp]:-}"),\"update_available\":$(json_bool "${CHK_AVAIL[$comp]:-0}"),\"last_checked_at\":$(json_str "$(ts)"),\"check_note\":$(json_str "${CHK_NOTE[$comp]:-}")"
+  else
+    # check failed: keep the last known "available" info, record why and when
+    json+=",\"check_note\":$(json_str "check failed: ${CHK_NOTE[$comp]:-unknown}"),\"last_check_failed_at\":$(json_str "$(ts)")"
+  fi
+  json+=",\"health\":$(json_str "$(component_health "$comp")")}"
+  status_put "$comp" "$json" || true
+}
+
+# ---------------------------------------------------------------------------------------------
+# Updater progress (platform_status component `updater`), refreshed every few seconds by a
+# background heartbeat while a run is in progress.
+# ---------------------------------------------------------------------------------------------
+UPD_STATE=idle UPD_STEP='' UPD_JOB=null UPD_STARTED='' UPD_FINISHED='' UPD_LAST_RESULT=null
+HEARTBEAT_PID=
+
+updater_json() {
+  local tail_json='[]' line first=1
+  if [[ -r ${LOG_FILE:-} ]]; then
+    tail_json='['
+    while IFS= read -r line; do
+      ((first)) || tail_json+=','
+      tail_json+=$(json_str "$line")
+      first=0
+    done < <(tail -n "${UPDATE_LOG_TAIL_LINES:-100}" "$LOG_FILE")
+    tail_json+=']'
+  fi
+  printf '{"state":%s,"job_id":%s,"step":%s,"started_at":%s,"finished_at":%s,"last_result":%s,"log_tail":%s}' \
+    "$(json_str "$UPD_STATE")" "$UPD_JOB" "$(json_str "$UPD_STEP")" "$(json_str "$UPD_STARTED")" \
+    "$(json_str "$UPD_FINISHED")" "$UPD_LAST_RESULT" "$tail_json"
+}
+
+# The heartbeat reads the state from a file (it runs in a subshell).
+updater_save() { printf '%s\n%s\n%s\n%s\n%s\n' "$UPD_STATE" "$UPD_STEP" "$UPD_JOB" "$UPD_STARTED" "$UPD_FINISHED" >"$STATE_DIR/updater.state"; }
+updater_publish() {
+  updater_save
+  [[ ${UPDATE_PUBLISH_STATUS:-1} == 1 ]] || return 0
+  PSQL_TIMEOUT=8 status_put updater "$(updater_json)" || true
+}
+set_step() {
+  UPD_STEP=$1
+  log "step: $1"
+  updater_save
+}
+set_state() {
+  UPD_STATE=$1
+  updater_publish
+}
+
+heartbeat_start() {
+  [[ ${UPDATE_PUBLISH_STATUS:-1} == 1 ]] || return 0
+  (
+    trap 'exit 0' TERM
+    while sleep "${UPDATE_HEARTBEAT_SECONDS:-4}"; do
+      {
+        IFS= read -r UPD_STATE
+        IFS= read -r UPD_STEP
+        IFS= read -r UPD_JOB
+        IFS= read -r UPD_STARTED
+        IFS= read -r UPD_FINISHED
+      } <"$STATE_DIR/updater.state" 2>/dev/null || continue
+      PSQL_TIMEOUT=6 status_put updater "$(updater_json)" >/dev/null 2>&1 || true
+    done
+  ) &
+  HEARTBEAT_PID=$!
+}
+heartbeat_stop() {
+  [[ -n $HEARTBEAT_PID ]] || return 0
+  kill "$HEARTBEAT_PID" 2>/dev/null || true
+  wait "$HEARTBEAT_PID" 2>/dev/null || true
+  HEARTBEAT_PID=
+}
+
+# ---------------------------------------------------------------------------------------------
+# Results of a run (one line per component: name<TAB>status<TAB>detail)
+#   status: updated | up-to-date | update-available | failed-rolled-back | failed |
+#           skipped-bad | skipped-manual-pin | not-deployed | check-failed
+# ---------------------------------------------------------------------------------------------
+result_add() { printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" >>"$RESULTS_FILE"; }
+results_json() {
+  local comp status detail first=1 out='{'
+  [[ -r $RESULTS_FILE ]] || {
+    printf '{}'
+    return
+  }
+  while IFS=$'\t' read -r comp status detail; do
+    ((first)) || out+=','
+    out+="$(json_str "$comp"):{\"status\":$(json_str "$status"),\"detail\":$(json_str "$detail")}"
+    first=0
+  done <"$RESULTS_FILE"
+  printf '%s}' "$out"
+}
+results_failed() { [[ -r $RESULTS_FILE ]] && cut -f2 "$RESULTS_FILE" | grep -q '^failed'; }
+
+# ---------------------------------------------------------------------------------------------
+# Image fetch
+# ---------------------------------------------------------------------------------------------
+# fetch_image REF (repo:tag@digest): pull, falling back to the mirror for Docker Hub images; the
+# local image ends up resolvable under REF (what compose starts).
+fetch_image() {
+  local ref=$1 m digest
+  [[ -n $(image_id "$ref") ]] && return 0
+  timeout 600 docker pull --quiet "$ref" >/dev/null 2>&1 && return 0
+  m=$(mirror_ref "${ref%%@*}") || return 1
+  digest=$(ref_digest "$ref")
+  timeout 600 docker pull --quiet "${m%:*}@$digest" >/dev/null 2>&1 || return 1
+  docker tag "${m%:*}@$digest" "${ref%%@*}" || return 1
+  [[ -n $(image_id "$ref") ]]
+}
+
+# Services of the deployer / console components that do not use APP_IMAGE (own image, e.g.
+# docker-guard): pull the tag, recreate when the image or the compose definition changed, wait
+# healthy; on failure the previous image is put back under the tag and the service recreated.
+# own_image_update CHECK_ONLY COMP:SVC...
+own_image_update() {
+  local check_only=$1 item comp svc img cid cur new rc=0
+  shift
+  for item in "$@"; do
+    comp=${item%%:*} svc=${item#*:}
+    img=$(svc_config "$svc" image)
+    cid=$(container_of "$svc")
+    if [[ -z $img || -z $cid ]]; then
+      result_add "$comp" not-deployed "$svc"
+      continue
+    fi
+    set_step "$comp: $svc ($img)"
+    cur=$(image_of_container "$cid")
+    if [[ $img != *@sha256:* && $SKIP_PULL != 1 ]]; then
+      [[ -n $(image_id "$img") && $(image_id "$img") == "$cur" ]] && docker tag "$cur" "$(image_repo "$img"):rollback" 2>/dev/null
+      timeout 600 docker pull --quiet "$img" >/dev/null 2>&1 || {
+        result_add "$comp" check-failed "$svc: cannot pull $img"
+        continue
+      }
+    fi
+    new=$(image_id "$img")
+    if [[ $new == "$cur" && $(running_hash "$cid") == "$(desired_hash "$svc")" && $FORCE != 1 ]]; then
+      result_add "$comp" up-to-date "$svc"
+      continue
+    fi
+    if [[ $check_only == 1 || $DRY_RUN == 1 ]]; then
+      result_add "$comp" update-available "$svc: $(short "$cur") -> $(short "$new")"
+      continue
+    fi
+    if recreate_wait "$svc"; then
+      result_add "$comp" updated "$svc: $(short "$cur") -> $(short "$new")"
+    else
+      rc=1
+      if [[ $new != "$cur" ]] && docker tag "$cur" "$img" 2>/dev/null && recreate_wait "$svc"; then
+        result_add "$comp" failed-rolled-back "$svc: $(short "$new") unhealthy, back on $(short "$cur")"
+      else
+        result_add "$comp" failed "$svc: unhealthy after the update"
+      fi
+    fi
+  done
+  return "$rc"
+}
+
+# ---------------------------------------------------------------------------------------------
+# Rolling procedures. Each returns 0 when every service runs the new image and is healthy.
+# ---------------------------------------------------------------------------------------------
+recreate_wait() {
+  local svc=$1 timeout=${2:-$HEALTH_TIMEOUT}
+  log "recreating $svc"
+  dc up -d --no-deps --force-recreate "$svc" >/dev/null 2>&1 || return 1
+  wait_healthy "$svc" "$timeout" || {
+    show_logs "$svc"
+    return 1
+  }
+}
+
+# Stateless pairs (haproxy, proxy, cloudflared): one at a time, the partner must be healthy
+# first; a pause after each lets clients notice the replacement (DNS, health checks).
+roll_pair() {
+  local comp=$1 svc other settle=${2:-5}
+  for svc in ${COMP_SERVICES[$comp]}; do
+    for other in ${COMP_SERVICES[$comp]}; do
+      [[ $other == "$svc" ]] && continue
+      wait_healthy "$other" 60 >/dev/null || {
+        err "$other is not healthy: not touching $svc"
+        return 1
+      }
+    done
+    set_step "$comp: replacing $svc"
+    recreate_wait "$svc" || return 1
+    sleep "$settle"
+  done
+}
+
+roll_etcd() {
+  # Single member: Patroni's failsafe_mode keeps the primary serving while etcd is down for the
+  # few seconds of the restart (verified: no failed request at 150 req/s).
+  set_step "etcd: restarting the single member (Patroni failsafe mode covers the gap)"
+  recreate_wait etcd 120 || return 1
+  local n
+  for n in pg-1 pg-2; do
+    [[ -n $(container_of "$n") ]] && dc exec -T "$n" pgha wait-healthy 2 120 </dev/null >/dev/null 2>&1 && return 0
+  done
+  err "the PostgreSQL cluster is not healthy after the etcd restart"
+  return 1
+}
+
+redis_cli_node() {
+  local node=$1
+  shift
+  dc exec -T "$node" redis-cli -h 127.0.0.1 "$@" </dev/null 2>/dev/null | tr -d '\r'
+}
+redis_master() { dc exec -T "${1:-sentinel-1}" redis-cli -p 26379 sentinel get-master-addr-by-name apphost </dev/null 2>/dev/null | head -n 1 | tr -d '\r'; }
+
+# wait until NODE is a replica in sync with MASTER (same replication offset, link up)
+redis_wait_sync() {
+  local node=$1 master=$2 timeout=${3:-120} start mo ro link
+  start=$(date +%s)
+  while (($(date +%s) - start < timeout)); do
+    link=$(redis_cli_node "$node" info replication | awk -F: '/^master_link_status:/ { print $2 }')
+    mo=$(redis_cli_node "$master" info replication | awk -F: '/^master_repl_offset:/ { print $2 }')
+    ro=$(redis_cli_node "$node" info replication | awk -F: '/^slave_repl_offset:/ { print $2 }')
+    if [[ $link == up && -n $mo && $mo == "$ro" ]]; then return 0; fi
+    sleep 1
+  done
+  err "$node did not catch up with $master within ${timeout}s"
+  return 1
+}
+
+redis_wait_master() {
+  local want=$1 timeout=${2:-60} start
+  start=$(date +%s)
+  while (($(date +%s) - start < timeout)); do
+    [[ $(redis_master) == "$want" ]] && [[ $(redis_cli_node "$want" info replication | awk -F: '/^role:/ { print $2 }') == master ]] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+roll_redis() {
+  local master replica s
+  master=$(redis_master)
+  [[ $master == redis-[12] ]] || {
+    err "cannot determine the Redis master from the Sentinels"
+    return 1
+  }
+  if [[ $master == redis-1 ]]; then replica=redis-2; else replica=redis-1; fi
+  set_step "redis: replacing replica $replica"
+  recreate_wait "$replica" || return 1
+  redis_wait_sync "$replica" "$master" 180 || return 1
+
+  set_step "redis: planned failover $master -> $replica"
+  # Pause writes on the master so the replica has every acknowledged write before it is promoted;
+  # clients just wait (the pause ends when the old master is reconfigured as a replica, their
+  # retried commands then reach the new master through HAProxy).
+  redis_cli_node "$master" client pause 10000 write >/dev/null
+  redis_wait_sync "$replica" "$master" 10 || {
+    redis_cli_node "$master" client unpause >/dev/null
+    return 1
+  }
+  dc exec -T sentinel-1 redis-cli -p 26379 sentinel failover apphost </dev/null >/dev/null 2>&1 || {
+    redis_cli_node "$master" client unpause >/dev/null
+    return 1
+  }
+  if ! redis_wait_master "$replica" 30; then
+    redis_cli_node "$master" client unpause >/dev/null
+    err "Sentinel did not promote $replica"
+    return 1
+  fi
+  redis_cli_node "$master" client unpause >/dev/null || true
+  sleep 3 # HAProxy: 2 failed checks at 500 ms mark the old master down
+
+  set_step "redis: replacing old master $master (now a replica)"
+  recreate_wait "$master" || return 1
+  redis_wait_sync "$master" "$replica" 180 || return 1
+
+  for s in sentinel-1 sentinel-2 sentinel-3; do
+    set_step "redis: replacing $s"
+    recreate_wait "$s" 60 || return 1
+    local ok=0
+    for _ in $(seq 1 30); do
+      if [[ $(redis_master "$s") == "$replica" ]] &&
+        dc exec -T "$s" redis-cli -p 26379 sentinel master apphost </dev/null 2>/dev/null | tr -d '\r' | grep -A1 -x num-other-sentinels | tail -n 1 | grep -qx 2; then
+        ok=1
+        break
+      fi
+      sleep 1
+    done
+    ((ok)) || {
+      err "$s does not see the master and its 2 peers"
+      return 1
+    }
+  done
+}
+
+pgha_on() {
+  local node=$1
+  shift
+  dc exec -T "$node" pgha "$@" </dev/null
+}
+
+roll_postgres() {
+  local leader replica
+  PG_LEADER=
+  pg_leader </dev/null || {
+    err "no PostgreSQL leader"
+    return 1
+  }
+  leader=$PG_LEADER
+  if [[ $leader == pg-1 ]]; then replica=pg-2; else replica=pg-1; fi
+  pgha_on "$leader" wait-healthy 2 60 >/dev/null || {
+    err "the cluster is not healthy (2 members streaming): not starting"
+    return 1
+  }
+  # While a member restarts the primary must not wait for it: synchronous mode is switched
+  # off around each restart and back on once the member streams again (no commit ever blocks,
+  # and the switchover below only happens with a synchronous standby that has every commit).
+  set_step "postgres: replacing replica $replica"
+  pgha_on "$leader" set-sync off 30 >/dev/null || return 1
+  recreate_wait "$replica" 600 || return 1
+  pgha_on "$leader" wait-streaming "$replica" 600 >/dev/null || return 1
+  pgha_on "$leader" set-sync on 30 >/dev/null || return 1
+  pgha_on "$leader" wait-sync "$replica" 120 >/dev/null || return 1
+
+  set_step "postgres: switchover $leader -> $replica"
+  pgha_on "$replica" switchover "$leader" "$replica" 120 >/dev/null || return 1
+  PG_LEADER=$replica
+
+  set_step "postgres: replacing old primary $leader (now a replica)"
+  pgha_on "$replica" set-sync off 30 >/dev/null || return 1
+  recreate_wait "$leader" 600 || return 1
+  pgha_on "$replica" wait-streaming "$leader" 600 >/dev/null || return 1
+  pgha_on "$replica" set-sync on 30 >/dev/null || return 1
+  pgha_on "$replica" wait-sync "$leader" 120 >/dev/null || return 1
+}
+
+# The PostgreSQL image is built locally on top of the pinned official image.
+build_patroni() {
+  local base=$1 img digest local_base rc=0
+  img=${2:-$(svc_config pg-1 image)}
+  set_step "postgres: building $img on $base"
+  # BuildKit resolves a `name@digest` FROM against the registry even when the image is already
+  # local (and Docker Hub rate-limits). Build from a local-only tag of the image fetched and
+  # digest-checked by fetch_image instead: no registry round trip, same bytes.
+  digest=$(ref_digest "$base")
+  [[ -n $digest && $(image_id "$base") == "$digest" ]] || {
+    err "postgres: base image $base is not present locally with the pinned digest"
+    return 1
+  }
+  local_base="apphost-patroni-base:${digest#sha256:}"
+  local_base=${local_base:0:42}
+  docker tag "$base" "$local_base" || return 1
+  local secret=()
+  [[ -n ${UPDATE_BUILD_CA_FILE:-} && -r ${UPDATE_BUILD_CA_FILE:-} ]] && secret=(--secret "id=build_ca,src=$UPDATE_BUILD_CA_FILE")
+  DOCKER_BUILDKIT=1 timeout 1800 docker build -q "${secret[@]}" --build-arg "PG_BASE_IMAGE=$local_base" \
+    --label "org.opencontainers.image.base.name=$base" -t "$img" "$REPO_DIR/docker/patroni" >/dev/null || rc=1
+  docker rmi "$local_base" >/dev/null 2>&1 || true
+  return $rc
+}
+
+# update_component COMP: pin -> fetch -> roll; on failure restore the previous pin and roll back.
+update_component() {
+  local comp=$1 old_ref new_ref var img old_img_ref=
+  old_ref=${CHK_CUR_REF[$comp]}
+  new_ref=${CHK_NEW_REF[$comp]}
+  var=${COMP_VAR[$comp]}
+  set_step "$comp: ${CHK_CUR_VER[$comp]} -> ${CHK_NEW_VER[$comp]}"
+  fetch_image "$new_ref" || {
+    err "$comp: cannot pull $new_ref"
+    result_add "$comp" failed "pull failed"
+    return 1
+  }
+  if [[ $comp == postgres ]]; then
+    img=$(svc_config pg-1 image)
+    old_img_ref=$(image_repo "$img"):rollback
+    [[ -n $(image_id "$img") ]] && docker tag "$img" "$old_img_ref"
+    build_patroni "$new_ref" || {
+      err "postgres: image build failed"
+      [[ -n $(image_id "$old_img_ref") ]] && docker tag "$old_img_ref" "$img"
+      result_add "$comp" failed "build failed"
+      return 1
+    }
+  fi
+  write_pin "$var" "$new_ref" || return 1
+  local rc=0
+  case $comp in
+    etcd) roll_etcd || rc=1 ;;
+    redis) roll_redis || rc=1 ;;
+    postgres) roll_postgres || rc=1 ;;
+    haproxy) roll_pair haproxy 5 || rc=1 ;;
+    proxy) roll_pair proxy 5 || rc=1 ;;
+    cloudflared) roll_pair cloudflared 10 || rc=1 ;;
+  esac
+  if ((rc == 0)); then
+    log "$comp updated to ${CHK_NEW_VER[$comp]} ($new_ref)"
+    result_add "$comp" updated "${CHK_CUR_VER[$comp]} -> ${CHK_NEW_VER[$comp]}"
+    return 0
+  fi
+  set_state rolling_back
+  err "$comp: rollout failed, rolling back to $old_ref"
+  write_pin "$var" "$old_ref" || true
+  [[ $comp == postgres && -n $old_img_ref && -n $(image_id "$old_img_ref") ]] && docker tag "$old_img_ref" "$img"
+  local back=0
+  case $comp in
+    etcd) roll_etcd || back=1 ;;
+    redis) roll_redis || back=1 ;;
+    postgres) roll_postgres || back=1 ;;
+    *) roll_pair "$comp" 5 || back=1 ;;
+  esac
+  echo "$new_ref $(ts) component=$comp" >>"$BAD_FILE"
+  if ((back == 0)); then
+    result_add "$comp" failed-rolled-back "kept ${CHK_CUR_VER[$comp]}; $new_ref marked bad"
+  else
+    result_add "$comp" failed "rollback incomplete: manual action needed"
+  fi
+  set_state updating
+  return 1
+}
+
+platform_is_bad() { [[ -f $BAD_FILE ]] && grep -q "^$1 " "$BAD_FILE"; }
+
+# Idempotent database roles that clusters bootstrapped by an older post-bootstrap.sh lack
+# (the group role of per-app roles). Runs as the local superuser through the unix socket.
+ensure_db_roles() {
+  psql_leader >/dev/null <<'SQL' || warn "could not check the database roles"
+SET log_statement = 'none';
+SELECT 'CREATE ROLE appharbor_apps NOLOGIN'
+ WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'appharbor_apps') \gexec
+SELECT 'GRANT appharbor_apps TO platform_admin WITH ADMIN OPTION'
+ WHERE EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'platform_admin')
+   AND NOT EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid JOIN pg_roles u ON u.oid = m.member
+                    WHERE g.rolname = 'appharbor_apps' AND u.rolname = 'platform_admin' AND m.admin_option) \gexec
+SQL
+}
+
+# platform_run CHECK_ONLY COMPONENTS... : check (and update) the platform components.
+platform_run() {
+  local check_only=$1 comp
+  shift
+  [[ $check_only == 1 || ${DRY_RUN:-0} == 1 ]] || ensure_db_roles
+  for comp in "$@"; do
+    [[ -n ${COMP_SERVICES[$comp]:-} ]] || continue
+    if [[ -z $(container_of "${COMP_SERVICES[$comp]%% *}") ]]; then
+      result_add "$comp" not-deployed ""
+      continue
+    fi
+    set_step "$comp: checking for a new image"
+    if ! check_component "$comp"; then
+      warn "$comp: check failed (${CHK_NOTE[$comp]})"
+      result_add "$comp" check-failed "${CHK_NOTE[$comp]}"
+      publish_component "$comp" 0
+      continue
+    fi
+    publish_component "$comp"
+    if [[ ${CHK_AVAIL[$comp]} != 1 ]]; then
+      result_add "$comp" up-to-date "${CHK_CUR_VER[$comp]}"
+      continue
+    fi
+    log "$comp: ${CHK_CUR_VER[$comp]} -> ${CHK_NEW_VER[$comp]} available (${CHK_NEW_REF[$comp]})"
+    if [[ $check_only == 1 ]]; then
+      result_add "$comp" update-available "${CHK_CUR_VER[$comp]} -> ${CHK_NEW_VER[$comp]}"
+      continue
+    fi
+    if [[ -n ${CHK_NOTE[$comp]} ]]; then
+      result_add "$comp" skipped-manual-pin "${CHK_NOTE[$comp]}"
+      continue
+    fi
+    if platform_is_bad "${CHK_NEW_REF[$comp]}" && [[ $FORCE == 0 ]]; then
+      result_add "$comp" skipped-bad "${CHK_NEW_REF[$comp]} failed before"
+      continue
+    fi
+    set_state updating
+    update_component "$comp" || true
+    config_reset
+    check_component "$comp" >/dev/null 2>&1 && publish_component "$comp"
+  done
+}

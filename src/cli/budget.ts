@@ -6,7 +6,7 @@
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { dirname } from 'node:path';
-import { computeBudget, budgetToEnvFile } from '../lib/budget.js';
+import { computeBudget, budgetToEnvFile, platformFactsEnv } from '../lib/budget.js';
 import { logger } from '../lib/logger.js';
 
 function hostMemBytes(): number {
@@ -31,13 +31,16 @@ const budget = computeBudget({
   memoryPercent: pct('APPHOST_MEMORY_PERCENT', 40),
   cpuPercent: pct('APPHOST_CPU_PERCENT', 50),
   appHostInstances: Number(process.env.APP_HOST_INSTANCES ?? 2) || 2,
+  pgNodes: Number(process.env.PG_NODE_COUNT ?? 2) || 2,
+  redisNodes: Number(process.env.REDIS_NODE_COUNT ?? 2) || 2,
+  extraReservedMb: Number(process.env.PLATFORM_EXTRA_RESERVED_MB ?? 384),
 });
 
 const outIdx = process.argv.indexOf('--out');
 const out = outIdx > 0 ? process.argv[outIdx + 1] : undefined;
 if (out) {
   mkdirSync(dirname(out), { recursive: true });
-  writeFileSync(out, budgetToEnvFile(budget));
+  writeFileSync(out, budgetToEnvFile(budget) + platformFactsEnv(process.env));
 }
 logger.info({ budget, out: out ?? null }, 'resource budget computed');
-if (!out) process.stdout.write(budgetToEnvFile(budget));
+if (!out) process.stdout.write(budgetToEnvFile(budget) + platformFactsEnv(process.env));

@@ -1,28 +1,43 @@
 # Shopify App Host — production stack (Oracle Cloud ARM64 / any linux/arm64 or amd64 host).
 #
-#   docker compose pull && docker compose up -d     # image published by CI on GHCR (APP_IMAGE)
-#   docker compose build && docker compose up -d    # or build it locally from this checkout
+#   docker compose pull && docker compose build pg-1 && docker compose up -d --remove-orphans
 #
-# Updates are applied by scripts/auto-update.sh (systemd timer, see scripts/install-autoupdate.sh):
-# it recreates app-host-blue, then app-host-green, one at a time behind the `proxy` (Caddy), so
-# one colour always serves. Do NOT use a plain `docker compose up -d` to roll out a new image or
-# an .env change: compose would recreate both colours at the same time (a few seconds of 502s).
+# Coming from the single-node layout (services `postgres` + `redis`)? Run
+# scripts/migrate-to-ha.sh once instead (logical copy into the HA cluster, old volume kept).
 #
-# Design notes
-# * No published ports. The only way in is the Cloudflare Tunnel (cloudflared dials out to
-#   Cloudflare; the public hostname -> http://proxy:8080 route is set in the dashboard).
-#   proxy (Caddy) load-balances app-host-blue/app-host-green with health checks and retries.
+# Updates are applied by scripts/auto-update.sh (systemd timer, see scripts/install-autoupdate.sh),
+# one container at a time so every tier always has a serving member:
+#   app-host-blue/green (behind the Caddy proxies), worker, PostgreSQL (replica, switchover, old
+#   primary), Redis (replica, Sentinel failover, old master), HAProxy, Caddy, cloudflared, etcd.
+# Do NOT use a plain `docker compose up -d` to roll out a new image or an .env change: compose
+# would recreate the members of a pair at the same time.
+#
+# Topology (no published ports; the only way in is the Cloudflare Tunnel)
+#
+#   Cloudflare ─► cloudflared-1/2 ─► proxy, proxy-2 (Caddy) ─► app-host-blue/green
+#                                     [edge]                        │ [platform]
+#        per-app containers (deployer) ── [data] ──► haproxy-1/2  ◄─┘  (DNS: pg, pg-replica, redis)
+#                                                       │ [backend]
+#                                   pg-1, pg-2 (Patroni) │ redis-1, redis-2, sentinel-1/2/3
+#                                         │ [dcs]
+#                                        etcd
+#
+# * backend, dcs, platform and data are `internal` networks (no route to the internet).
+#   Application containers never see the database nodes: they only reach HAProxy, which always
+#   points at the current PostgreSQL primary (pg:5432; replicas on pg:5433) and Redis master
+#   (redis:6379). `data` is the network the deployer attaches per-app containers to; they see
+#   nothing but HAProxy there.
 # * No fixed per-container limits. The whole stack runs inside the systemd slice
-#   `shopify-apps.slice` (created by scripts/install-slice.sh) which caps the stack as a whole
-#   (MemoryHigh/MemoryMax/CPUQuota as a percentage of the machine). Docker must use the
-#   systemd cgroup driver for `cgroup_parent: shopify-apps.slice` to land in that slice.
-# * Inside the slice, each service is sized from the budget computed once at startup by the
-#   one-shot `budget` container (written to the `budget` volume as budget.env).
-# * oom_score_adj decides who dies first if the slice hits MemoryMax: worker, then the
-#   app-hosts; postgres, redis and the proxy are protected or neutral.
+#   `shopify-apps.slice` (scripts/install-slice.sh); each service sizes itself from the budget
+#   computed by the one-shot `budget` container (budget.env), including APPS_MEM_BUDGET_MB, the
+#   memory left for deployed apps.
+# * oom_score_adj decides who dies first if the slice hits MemoryMax: worker, app-hosts, then
+#   the stateless edge; databases, etcd and HAProxy are protected.
+# * Every image is pinned by tag AND digest (the *_IMAGE defaults below, overridden by the block
+#   scripts/auto-update.sh manages in .env). The PostgreSQL image is built locally from the
+#   official postgres image + Patroni (docker/patroni/Dockerfile).
 #
-# Secrets/config come from ./.env (see .env.example). Compose also reads ./.env for the
-# ${VAR} interpolation below.
+# Secrets/config come from ./.env (see .env.example).
 
 name: shopify-app-host
 
@@ -31,6 +46,13 @@ x-logging: &logging
   options:
     max-size: '10m'
     max-file: '3'
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ['no-new-privileges:true']
+  cgroup_parent: shopify-apps.slice
+  logging: *logging
 
 # One image for budget, app-host-blue/green and worker. `docker compose pull` fetches it from
 # the registry; `docker compose build` builds it locally under the same name. pull_policy
@@ -43,6 +65,261 @@ x-app-image: &app-image
     context: .
     dockerfile: Dockerfile
 
+# ---------------------------------------------------------------------------------------------
+# PostgreSQL nodes: official postgres image + Patroni + pgBackRest (docker/patroni/).
+# ---------------------------------------------------------------------------------------------
+x-patroni: &patroni
+  image: ${PATRONI_IMAGE:-apphost-patroni:${PG_MAJOR:-16}}
+  pull_policy: missing
+  build:
+    context: docker/patroni
+    args:
+      PG_BASE_IMAGE: ${PG_BASE_IMAGE:-postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37}
+  init: true
+  environment: &patroni-env
+    PATRONI_SCOPE: apphost-pg${PG_MAJOR:-16}
+    PATRONI_ETCD3_HOSTS: etcd:2379
+    PATRONI_SUPERUSER_PASSWORD: ${PG_SUPERUSER_PASSWORD:?PG_SUPERUSER_PASSWORD must be set in .env}
+    PATRONI_REPLICATION_PASSWORD: ${PG_REPLICATION_PASSWORD:?PG_REPLICATION_PASSWORD must be set in .env}
+    PATRONI_REWIND_PASSWORD: ${PG_REWIND_PASSWORD:?PG_REWIND_PASSWORD must be set in .env}
+    PATRONI_RESTAPI_USERNAME: patroni
+    PATRONI_RESTAPI_PASSWORD: ${PATRONI_API_PASSWORD:?PATRONI_API_PASSWORD must be set in .env}
+    # Used once, by the node that bootstraps the cluster (post-bootstrap.sh).
+    APPHOST_DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+    PG_PLATFORM_ADMIN_PASSWORD: ${PG_PLATFORM_ADMIN_PASSWORD:?PG_PLATFORM_ADMIN_PASSWORD must be set in .env}
+    BACKUP_CIPHER_PASS: ${BACKUP_CIPHER_PASS:?BACKUP_CIPHER_PASS must be set in .env}
+    BACKUP_RETENTION_FULL: ${BACKUP_RETENTION_FULL:-2}
+    BACKUP_STANZA: apphost-pg${PG_MAJOR:-16}
+    PG_SYNC_MODE: ${PG_SYNC_MODE:-on}
+    # 1 = only local / replication connections (scripts/pg-major-upgrade.sh while it restores).
+    PG_MAINTENANCE: ${PG_MAINTENANCE:-0}
+    # For `docker compose exec pg-N patronictl|pgha|pgbackrest ...` (files rendered at start).
+    PATRONICTL_CONFIG_FILE: /run/patroni/patroni.yml
+    PGBACKREST_CONFIG: /run/pgbackrest/pgbackrest.conf
+    PGBACKREST_STANZA: apphost-pg${PG_MAJOR:-16}
+  tmpfs:
+    - /run/patroni:size=1m,uid=999,gid=999,mode=0700
+    - /run/pgbackrest:size=1m,uid=999,gid=999,mode=0700
+    - /var/run/postgresql:size=1m,uid=999,gid=999,mode=2775
+    - /tmp:size=256m,uid=999,gid=999,mode=1777
+  shm_size: 256m
+  networks: [backend, dcs]
+  depends_on:
+    budget:
+      condition: service_completed_successfully
+    etcd:
+      condition: service_healthy
+  # Patroni stops PostgreSQL with a fast shutdown and releases the leader key (a replica takes
+  # over at once); give it time to do so cleanly.
+  stop_grace_period: 60s
+  healthcheck:
+    # Patroni GET /health: 200 when PostgreSQL is up (primary, or replica in recovery).
+    test:
+      - CMD
+      - python3
+      - -c
+      - "import sys,urllib.request as u;sys.exit(0 if u.urlopen('http://127.0.0.1:8008/health',timeout=3).status==200 else 1)"
+    interval: 5s
+    timeout: 4s
+    retries: 3
+    start_period: 300s
+    start_interval: 2s
+  restart: unless-stopped
+  <<: *hardening
+  oom_score_adj: -800
+  deploy:
+    resources:
+      reservations:
+        memory: 128M
+
+# ---------------------------------------------------------------------------------------------
+# Redis nodes (master + replica, AOF) and Sentinels. Generated configs live on tmpfs.
+# ---------------------------------------------------------------------------------------------
+x-redis-node: &redis-node
+  image: ${REDIS_IMAGE:-redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe}
+  user: '999:1000'
+  entrypoint: ['sh', '/docker/redis/node-entrypoint.sh']
+  environment: &redis-node-env
+    REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+    REDIS_MONITOR_PASSWORD: ${REDIS_MONITOR_PASSWORD:?REDIS_MONITOR_PASSWORD must be set in .env}
+    SENTINEL_PASSWORD: ${SENTINEL_PASSWORD:?SENTINEL_PASSWORD must be set in .env}
+    # Lets `redis-cli` (healthcheck, `docker compose exec redis-N redis-cli`) authenticate
+    # without putting the password on a command line.
+    REDISCLI_AUTH: ${REDIS_PASSWORD}
+  volumes:
+    - budget:/run/budget:ro
+    - ./docker/redis:/docker/redis:ro
+  tmpfs:
+    - /tmp:size=8m,uid=999,gid=1000,mode=0700
+  networks: [backend]
+  depends_on:
+    budget:
+      condition: service_completed_successfully
+  stop_grace_period: 30s
+  healthcheck:
+    test: ['CMD-SHELL', 'redis-cli -h 127.0.0.1 ping | grep -q PONG']
+    interval: 5s
+    timeout: 4s
+    retries: 3
+    start_period: 60s
+    start_interval: 1s
+  restart: unless-stopped
+  <<: *hardening
+  oom_score_adj: -800
+  deploy:
+    resources:
+      reservations:
+        memory: 32M
+
+x-sentinel: &sentinel
+  image: ${REDIS_IMAGE:-redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe}
+  user: '999:1000'
+  entrypoint: ['sh', '/docker/redis/sentinel-entrypoint.sh']
+  environment: &sentinel-env
+    REDIS_PASSWORD: ${REDIS_PASSWORD}
+    SENTINEL_PASSWORD: ${SENTINEL_PASSWORD}
+    REDISCLI_AUTH: ${SENTINEL_PASSWORD}
+  volumes:
+    - ./docker/redis:/docker/redis:ro
+  tmpfs:
+    - /tmp:size=4m,uid=999,gid=1000,mode=0700
+  networks: [backend]
+  depends_on:
+    redis-1:
+      condition: service_healthy
+  stop_grace_period: 10s
+  healthcheck:
+    test: ['CMD-SHELL', 'redis-cli -h 127.0.0.1 -p 26379 ping | grep -q PONG']
+    interval: 5s
+    timeout: 4s
+    retries: 3
+    start_period: 30s
+    start_interval: 1s
+  restart: unless-stopped
+  <<: *hardening
+  oom_score_adj: -600
+  deploy:
+    resources:
+      reservations:
+        memory: 8M
+
+# ---------------------------------------------------------------------------------------------
+# HAProxy: two identical instances sharing the names pg / pg-replica / redis.
+# ---------------------------------------------------------------------------------------------
+x-haproxy: &haproxy
+  image: ${HAPROXY_IMAGE:-haproxy:3.2-alpine@sha256:7c37838c41c055e5105217cd118c26274a698c00d4a68c0b26271277f25c6b61}
+  environment:
+    REDIS_MONITOR_PASSWORD: ${REDIS_MONITOR_PASSWORD}
+  labels:
+    # The deployer connects these containers to every per-app network (appnet-*) under these
+    # DNS aliases: apps reach pg:5432 (primary) and redis:6379 (master) and nothing else of
+    # the platform. Both instances carry it, so each app network has two fronts.
+    appharbor.attach-aliases: 'pg,redis'
+  volumes:
+    # Directory mount: a `git pull` that replaces haproxy.cfg is visible inside (hitless reload).
+    - ./docker/haproxy:/usr/local/etc/haproxy:ro
+  tmpfs:
+    - /tmp:size=4m,mode=1777
+  networks:
+    backend: {}
+    platform:
+      aliases: [pg, pg-replica, redis]
+    data:
+      aliases: [pg, pg-replica, redis]
+  # SIGUSR1 = soft stop: listeners close at once (new connections go to the other instance),
+  # established sessions get up to hard-stop-after (8s) to finish.
+  stop_signal: SIGUSR1
+  stop_grace_period: 15s
+  healthcheck:
+    test: ['CMD', 'wget', '-q', '-O', '/dev/null', '-T', '2', 'http://127.0.0.1:8404/healthz']
+    interval: 5s
+    timeout: 3s
+    retries: 2
+    start_period: 10s
+    start_interval: 1s
+  restart: unless-stopped
+  <<: *hardening
+  oom_score_adj: -700
+  deploy:
+    resources:
+      reservations:
+        memory: 16M
+
+# ---------------------------------------------------------------------------------------------
+# Reverse proxy (Caddy), two identical instances; config docker/caddy/Caddyfile.
+# ---------------------------------------------------------------------------------------------
+x-proxy: &proxy
+  image: ${CADDY_IMAGE:-caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0}
+  user: '65534:65534'
+  environment:
+    PROXY_MAX_BODY_SIZE: ${PROXY_MAX_BODY_SIZE:-8MB}
+  volumes:
+    # Directory (not single-file) bind mount: `git pull` replaces the file with a new inode,
+    # which a single-file mount would never see, so `caddy reload` would keep the old config.
+    - ./docker/caddy:/etc/caddy:ro
+  tmpfs:
+    - /data:size=8m,uid=65534,gid=65534,mode=0700
+    - /config:size=8m,uid=65534,gid=65534,mode=0700
+  networks:
+    edge:
+      # Both instances answer to `proxy` (cloudflared's origin http://proxy:8080).
+      aliases: [proxy]
+  depends_on:
+    # First boot only: start routing once both colours are up. The update script recreates
+    # the colours with --no-deps, which never touches the proxy.
+    app-host-blue:
+      condition: service_healthy
+    app-host-green:
+      condition: service_healthy
+  stop_grace_period: 20s
+  healthcheck:
+    # Caddy's own liveness through its loopback-only admin API (independent of the backends).
+    test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:2019/reverse_proxy/upstreams']
+    interval: 10s
+    timeout: 5s
+    retries: 3
+    start_period: 10s
+    start_interval: 1s
+  restart: unless-stopped
+  <<: *hardening
+  oom_score_adj: 0
+  deploy:
+    resources:
+      reservations:
+        memory: 16M
+
+x-cloudflared: &cloudflared
+  image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254}
+  # Metrics/readiness server bound to the container's loopback only (not reachable from
+  # other containers, never published). /ready returns 200 once >= 1 edge connection is up.
+  command: ['tunnel', '--no-autoupdate', '--metrics', '127.0.0.1:2000', 'run']
+  environment:
+    # Both replicas run the SAME tunnel (same token): Cloudflare spreads requests over all
+    # connected replicas and stops using one as soon as its connections drop.
+    TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?CLOUDFLARE_TUNNEL_TOKEN must be set in .env}
+  networks: [edge]
+  depends_on:
+    proxy:
+      condition: service_healthy
+  # cloudflared unregisters its connections on SIGTERM and waits up to --grace-period (30s
+  # default) for in-flight requests.
+  stop_grace_period: 40s
+  healthcheck:
+    # The image is distroless (no shell/curl). `cloudflared tunnel ready` queries /ready.
+    test: ['CMD', 'cloudflared', 'tunnel', '--metrics', '127.0.0.1:2000', 'ready']
+    interval: 10s
+    timeout: 5s
+    retries: 3
+    start_period: 30s
+    start_interval: 2s
+  restart: unless-stopped
+  <<: *hardening
+  oom_score_adj: 0
+  deploy:
+    resources:
+      reservations:
+        memory: 32M
+
 services:
   # ---------------------------------------------------------------------------
   # One-shot init container: computes the resource budget from host RAM/CPUs and
@@ -50,7 +327,7 @@ services:
   # (Inside a container /proc/meminfo and the CPU count show the HOST, which is what we want.)
   # ---------------------------------------------------------------------------
   budget:
-    <<: *app-image
+    <<: [*app-image, *hardening]
     entrypoint: ['node', 'dist/cli/budget.js']
     command: ['--out', '/run/budget/budget.env']
     environment:
@@ -60,86 +337,136 @@ services:
       APPHOST_CPU_PERCENT: ${APPHOST_CPU_PERCENT:-50}
       # app-host-blue + app-host-green: the HTTP share of the budget is split between them.
       APP_HOST_INSTANCES: ${APP_HOST_INSTANCES:-2}
+      PG_NODE_COUNT: 2
+      REDIS_NODE_COUNT: 2
+      # Deployer + admin console reservation (MB), subtracted before APPS_MEM_BUDGET_MB.
+      PLATFORM_EXTRA_RESERVED_MB: ${PLATFORM_EXTRA_RESERVED_MB:-384}
     volumes:
       - budget:/run/budget
     network_mode: none
     restart: 'no'
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ['no-new-privileges:true']
-    cgroup_parent: shopify-apps.slice
     oom_score_adj: 0
     deploy:
       resources:
         reservations:
           memory: 16M
-    logging: *logging
 
-  postgres:
-    image: postgres:16-alpine
-    entrypoint: ['sh', '/docker/postgres-entrypoint.sh']
-    environment:
-      POSTGRES_USER: apphost
-      POSTGRES_DB: apphost
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+  # ---------------------------------------------------------------------------
+  # etcd: Patroni's DCS (leader key). ONE member, on purpose: every member would run on this
+  # same host, so 3 members add no protection against losing the host and cost RAM/IO. Patroni's
+  # failsafe_mode keeps the primary running while etcd restarts (e.g. its own update).
+  # Runs as root (the official image is distroless and owns its data dir as root) but with no
+  # capabilities, a read-only root filesystem, and only the database nodes can reach it (dcs).
+  # ---------------------------------------------------------------------------
+  etcd:
+    image: ${ETCD_IMAGE:-quay.io/coreos/etcd:v3.6.8@sha256:b88bf32c663e2599bd3742ded6cd9106431288528c0d2c9425fb03f348f59419}
+    command:
+      - etcd
+      - --name=etcd
+      - --data-dir=/var/lib/etcd/data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd:2379
+      - --listen-peer-urls=http://127.0.0.1:2380
+      - --initial-advertise-peer-urls=http://127.0.0.1:2380
+      - --initial-cluster=etcd=http://127.0.0.1:2380
+      - --initial-cluster-state=new
+      - --auto-compaction-mode=periodic
+      - --auto-compaction-retention=1h
+      - --quota-backend-bytes=268435456
+      - --log-level=warn
     volumes:
-      - pgdata:/var/lib/postgresql/data
-      - budget:/run/budget:ro
-      - ./docker/postgres-entrypoint.sh:/docker/postgres-entrypoint.sh:ro
-    networks: [backend]
-    depends_on:
-      budget:
-        condition: service_completed_successfully
-    shm_size: 128m
-    stop_grace_period: 60s
+      - etcd-data:/var/lib/etcd
+    networks: [dcs]
+    stop_grace_period: 20s
     healthcheck:
-      # -h 127.0.0.1 (TCP) so the check stays red while initdb's temporary socket-only
-      # server is running on first boot.
-      test: ['CMD', 'pg_isready', '-h', '127.0.0.1', '-U', 'apphost', '-d', 'apphost']
-      interval: 10s
-      timeout: 5s
-      retries: 6
-      start_period: 60s
-    restart: unless-stopped
-    cgroup_parent: shopify-apps.slice
-    oom_score_adj: -500
-    deploy:
-      resources:
-        reservations:
-          memory: 128M
-    logging: *logging
-
-  redis:
-    image: redis:7-alpine
-    entrypoint: ['sh', '/docker/redis-entrypoint.sh']
-    environment:
-      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
-      # Lets `redis-cli` (healthcheck, `docker compose exec redis redis-cli`) authenticate
-      # without putting the password on a command line.
-      REDISCLI_AUTH: ${REDIS_PASSWORD}
-    volumes:
-      - redisdata:/data
-      - budget:/run/budget:ro
-      - ./docker/redis-entrypoint.sh:/docker/redis-entrypoint.sh:ro
-    networks: [backend]
-    depends_on:
-      budget:
-        condition: service_completed_successfully
-    stop_grace_period: 30s
-    healthcheck:
-      test: ['CMD-SHELL', 'redis-cli -h 127.0.0.1 ping | grep -q PONG']
-      interval: 10s
-      timeout: 5s
-      retries: 6
+      test:
+        ['CMD', 'etcdctl', '--endpoints=http://127.0.0.1:2379', '--command-timeout=2s', 'endpoint', 'health']
+      interval: 5s
+      timeout: 4s
+      retries: 3
       start_period: 20s
+      start_interval: 1s
     restart: unless-stopped
-    cgroup_parent: shopify-apps.slice
-    oom_score_adj: -500
+    <<: *hardening
+    oom_score_adj: -900
     deploy:
       resources:
         reservations:
           memory: 32M
-    logging: *logging
+
+  pg-1:
+    <<: *patroni
+    hostname: pg-1
+    environment:
+      <<: *patroni-env
+      PATRONI_NAME: pg-1
+    volumes:
+      - pg-1-data:/var/lib/postgresql/data
+      - pgbackrest:/var/lib/pgbackrest
+      - budget:/run/budget:ro
+
+  pg-2:
+    <<: *patroni
+    hostname: pg-2
+    environment:
+      <<: *patroni-env
+      PATRONI_NAME: pg-2
+    volumes:
+      - pg-2-data:/var/lib/postgresql/data
+      - pgbackrest:/var/lib/pgbackrest
+      - budget:/run/budget:ro
+
+  redis-1:
+    <<: *redis-node
+    hostname: redis-1
+    environment:
+      <<: *redis-node-env
+      NODE_NAME: redis-1
+    volumes:
+      # The single-node layout's volume: its AOF/RDB are picked up as is.
+      - redisdata:/data
+      - budget:/run/budget:ro
+      - ./docker/redis:/docker/redis:ro
+
+  redis-2:
+    <<: *redis-node
+    hostname: redis-2
+    environment:
+      <<: *redis-node-env
+      NODE_NAME: redis-2
+    volumes:
+      - redis-2-data:/data
+      - budget:/run/budget:ro
+      - ./docker/redis:/docker/redis:ro
+
+  sentinel-1:
+    <<: *sentinel
+    hostname: sentinel-1
+    environment:
+      <<: *sentinel-env
+      NODE_NAME: sentinel-1
+
+  sentinel-2:
+    <<: *sentinel
+    hostname: sentinel-2
+    environment:
+      <<: *sentinel-env
+      NODE_NAME: sentinel-2
+
+  sentinel-3:
+    <<: *sentinel
+    hostname: sentinel-3
+    environment:
+      <<: *sentinel-env
+      NODE_NAME: sentinel-3
+
+  haproxy-1:
+    <<: *haproxy
+    hostname: haproxy-1
+
+  haproxy-2:
+    <<: *haproxy
+    hostname: haproxy-2
 
   # ---------------------------------------------------------------------------
   # Two identical app-host instances ("colours"). Both serve traffic through the proxy; an
@@ -151,7 +478,7 @@ services:
   # be backward compatible (expand/contract), the other colour still runs the previous code.
   # ---------------------------------------------------------------------------
   app-host-blue: &app-host
-    <<: *app-image
+    <<: [*app-image, *hardening]
     command: ['server']
     init: true
     env_file: [.env]
@@ -160,22 +487,29 @@ services:
       APPS_DIR: /app/apps
       SERVICE_NAME: app-host-blue
       # Built from the passwords so they are defined once in .env (use hex/alphanumeric passwords).
-      DATABASE_URL: postgres://apphost:${POSTGRES_PASSWORD}@postgres:5432/apphost
+      # pg / redis are the HAProxy names: they always point at the current primary / master.
+      DATABASE_URL: postgres://apphost:${POSTGRES_PASSWORD}@pg:5432/apphost
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      # Each Redis node individually (through HAProxy), for clients that must reach every node
+      # (ACL changes are not replicated).
+      REDIS_NODES: redis:6381,redis:6382
+      # How long a DB call keeps retrying across a failover before failing (ms).
+      PG_RETRY_WINDOW_MS: ${PG_RETRY_WINDOW_MS:-30000}
     volumes:
       - ./apps:/app/apps:ro
       - budget:/run/budget:ro
     tmpfs:
       - /tmp:size=64m,mode=1777
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ['no-new-privileges:true']
-    # backend: postgres/redis (no internet). edge: egress to Shopify APIs + reachable by the proxy.
-    networks: [backend, edge]
+    # platform: HAProxy (pg, redis); no internet. edge: egress to Shopify APIs + the proxies.
+    networks: [platform, edge]
     depends_on:
-      postgres:
+      haproxy-1:
         condition: service_healthy
-      redis:
+      haproxy-2:
+        condition: service_healthy
+      pg-1:
+        condition: service_healthy
+      redis-1:
         condition: service_healthy
     # > DRAIN_DELAY_MS (5s) + SHUTDOWN_TIMEOUT_MS (20s) + margin.
     stop_grace_period: 40s
@@ -193,13 +527,11 @@ services:
       start_period: 90s
       start_interval: 2s
     restart: unless-stopped
-    cgroup_parent: shopify-apps.slice
     oom_score_adj: 500
     deploy:
       resources:
         reservations:
           memory: 128M
-    logging: *logging
 
   app-host-green:
     <<: *app-host
@@ -207,54 +539,16 @@ services:
       <<: *app-host-env
       SERVICE_NAME: app-host-green
 
-  # ---------------------------------------------------------------------------
-  # Reverse proxy (Caddy): the single entry point for cloudflared. Round-robins the two
-  # app-host colours with active health checks on /healthz and retries requests that could not
-  # be delivered to one colour on the other one. Config: docker/caddy/Caddyfile.
-  # ---------------------------------------------------------------------------
   proxy:
-    image: caddy:2-alpine
-    user: '65534:65534'
-    environment:
-      PROXY_MAX_BODY_SIZE: ${PROXY_MAX_BODY_SIZE:-8MB}
-    volumes:
-      # Directory (not single-file) bind mount: `git pull` replaces the file with a new inode,
-      # which a single-file mount would never see, so `caddy reload` would keep the old config.
-      - ./docker/caddy:/etc/caddy:ro
-    tmpfs:
-      - /data:size=8m,uid=65534,gid=65534,mode=0700
-      - /config:size=8m,uid=65534,gid=65534,mode=0700
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ['no-new-privileges:true']
-    # Same network as cloudflared and the app-hosts; no published port.
-    networks: [edge]
-    depends_on:
-      # First boot only: start routing once both colours are up. The update script recreates
-      # the colours with --no-deps, which never touches the proxy.
-      app-host-blue:
-        condition: service_healthy
-      app-host-green:
-        condition: service_healthy
-    stop_grace_period: 20s
-    healthcheck:
-      # Caddy's own liveness through its loopback-only admin API (independent of the backends).
-      test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:2019/reverse_proxy/upstreams']
-      interval: 10s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
-    restart: unless-stopped
-    cgroup_parent: shopify-apps.slice
-    oom_score_adj: 0
-    deploy:
-      resources:
-        reservations:
-          memory: 16M
-    logging: *logging
+    <<: *proxy
+    hostname: proxy-1
+
+  proxy-2:
+    <<: *proxy
+    hostname: proxy-2
 
   worker:
-    <<: *app-image
+    <<: [*app-image, *hardening]
     command: ['worker']
     init: true
     env_file: [.env]
@@ -262,27 +556,20 @@ services:
       NODE_ENV: production
       APPS_DIR: /app/apps
       SERVICE_NAME: worker
-      # Built from the passwords so they are defined once in .env (use hex/alphanumeric passwords).
-      DATABASE_URL: postgres://apphost:${POSTGRES_PASSWORD}@postgres:5432/apphost
+      DATABASE_URL: postgres://apphost:${POSTGRES_PASSWORD}@pg:5432/apphost
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      REDIS_NODES: redis:6381,redis:6382
+      PG_RETRY_WINDOW_MS: ${PG_RETRY_WINDOW_MS:-30000}
     volumes:
       - ./apps:/app/apps:ro
       - budget:/run/budget:ro
     tmpfs:
       - /tmp:size=16m,mode=1777
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ['no-new-privileges:true']
-    networks: [backend, edge]
+    networks: [platform, edge]
     depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
       # The app-host primary applies the SQL migrations at boot (advisory lock) before it
       # reports healthy; waiting for it avoids the worker starting against an empty schema on
-      # first boot. The update script recreates services with --no-deps, so recreating
-      # app-host-blue never restarts the worker (and vice versa).
+      # first boot. The update script recreates services with --no-deps.
       app-host-blue:
         condition: service_healthy
     # The worker waits for running jobs on SIGTERM (at most SHUTDOWN_TIMEOUT_MS, 20s).
@@ -300,54 +587,49 @@ services:
       start_period: 90s
       start_interval: 5s
     restart: unless-stopped
-    cgroup_parent: shopify-apps.slice
     oom_score_adj: 800
     deploy:
       resources:
         reservations:
           memory: 64M
-    logging: *logging
 
-  cloudflared:
-    image: cloudflare/cloudflared:2026.12.0
-    # Metrics/readiness server bound to the container's loopback only (not reachable from
-    # other containers, never published). /ready returns 200 once >= 1 edge connection is up.
-    command: ['tunnel', '--no-autoupdate', '--metrics', '127.0.0.1:2000', 'run']
-    environment:
-      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?CLOUDFLARE_TUNNEL_TOKEN must be set in .env}
-    networks: [edge]
-    depends_on:
-      proxy:
-        condition: service_healthy
-    healthcheck:
-      # The image is distroless (no shell/curl). `cloudflared tunnel ready` (cloudflared
-      # >= 2024.11) queries the /ready endpoint of the metrics server and exits non-zero
-      # unless it returns 200.
-      test: ['CMD', 'cloudflared', 'tunnel', '--metrics', '127.0.0.1:2000', 'ready']
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 30s
-    restart: unless-stopped
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ['no-new-privileges:true']
-    cgroup_parent: shopify-apps.slice
-    oom_score_adj: 0
-    deploy:
-      resources:
-        reservations:
-          memory: 32M
-    logging: *logging
+  cloudflared-1:
+    <<: *cloudflared
+    hostname: cloudflared-1
+
+  cloudflared-2:
+    <<: *cloudflared
+    hostname: cloudflared-2
 
 networks:
-  # Postgres/Redis live here only: no route to the internet, no published ports.
+  # Database nodes, Redis nodes, Sentinels and HAProxy: no route to the internet.
   backend:
     internal: true
+  # etcd and the Patroni nodes only.
+  dcs:
+    internal: true
+  # HAProxy <-> platform services (app-host, worker, deployer, console).
+  platform:
+    internal: true
+  # HAProxy <-> per-app containers started by the deployer (docker network connect / --network
+  # <project>_data). They reach pg / redis through HAProxy and nothing else of the platform.
+  data:
+    internal: true
+    attachable: true
   # Egress (Shopify APIs, Cloudflare edge) and the cloudflared -> proxy -> app-host hops.
   edge: {}
 
 volumes:
-  pgdata:
+  # PostgreSQL node volumes (one data directory per major inside: pg16/, pg17/, ...).
+  pg-1-data:
+  pg-2-data:
+  # pgBackRest repository shared by both nodes (encrypted; see scripts/pg-backup.sh).
+  pgbackrest:
+  etcd-data:
+  # redis-1 keeps the single-node layout's volume; redis-2 resyncs from it.
   redisdata:
+  redis-2-data:
   budget:
+  # Single-node PostgreSQL volume of the previous layout: no longer mounted, kept untouched by
+  # scripts/migrate-to-ha.sh as the rollback point. Delete it by hand once you are confident.
+  pgdata:

@@ -1,0 +1,3 @@
+# Follow `source`d helper libraries (scripts/lib/*.sh) relative to the sourcing script.
+external-sources=true
+source-path=SCRIPTDIR

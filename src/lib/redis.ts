@@ -1,12 +1,59 @@
-import { Redis } from 'ioredis';
+import { Redis, type RedisOptions } from 'ioredis';
 
-export function createRedis(url: string): Redis {
-  return new Redis(url, {
-    maxRetriesPerRequest: 3,
+/**
+ * The app talks to `redis:6379`, an HAProxy that only routes to the node reporting
+ * `role:master` (Sentinel-managed). During a failover the connection is cut (or the old master
+ * answers READONLY for a moment); the options below make that transparent:
+ *  - reconnect forever with capped exponential backoff + jitter;
+ *  - commands issued while disconnected wait in the offline queue, and commands that were in
+ *    flight when the socket died are re-sent after reconnect;
+ *  - a READONLY reply (we still reach a demoted master) forces a reconnect and re-sends the
+ *    command (reconnectOnError → 2), HAProxy then routes the new connection to the new master;
+ *  - maxRetriesPerRequest bounds how many reconnect attempts a single command survives
+ *    (~20 attempts ≈ 15–20 s, comfortably above a Sentinel failover of ~4–6 s).
+ */
+export interface CreateRedisOptions {
+  onReconnect?: (info: { attempt: number; delayMs: number }) => void;
+  maxRetriesPerRequest?: number;
+}
+
+export const REDIS_RECONNECT_MAX_DELAY_MS = 1_000;
+
+export function redisRetryDelay(times: number, rand = Math.random): number {
+  const d = Math.min(REDIS_RECONNECT_MAX_DELAY_MS, 50 * 2 ** Math.max(0, times - 1));
+  return Math.round(d * (0.75 + rand() * 0.5));
+}
+
+/** Errors that mean "you are talking to a replica": reconnect and re-send the command. */
+export function isRedisFailoverError(err: Pick<Error, 'message'>): boolean {
+  return /^(READONLY|MASTERDOWN|LOADING|NOREPLICAS)\b/.test(err.message);
+}
+
+export function redisOptions(opts: CreateRedisOptions = {}): RedisOptions {
+  return {
+    maxRetriesPerRequest: opts.maxRetriesPerRequest ?? 20,
     enableReadyCheck: true,
+    enableOfflineQueue: true,
+    autoResendUnfulfilledCommands: true,
     lazyConnect: false,
+    connectTimeout: 3_000,
+    keepAlive: 10_000,
     connectionName: process.env.SERVICE_NAME ?? 'app-host',
-  });
+    retryStrategy: (times) => {
+      const delayMs = redisRetryDelay(times);
+      opts.onReconnect?.({ attempt: times, delayMs });
+      return delayMs;
+    },
+    reconnectOnError: (err) => (isRedisFailoverError(err) ? 2 : false),
+  };
+}
+
+export function createRedis(url: string, opts: CreateRedisOptions = {}): Redis {
+  const redis = new Redis(url, redisOptions(opts));
+  // Connection errors are handled by the retry strategy; an unhandled 'error' event would
+  // only spam stderr ("Unhandled error event").
+  redis.on('error', () => {});
+  return redis;
 }
 
 /** Distributed lock (SET NX PX). Returns a release function or null if not acquired. */
