@@ -68,7 +68,10 @@ export const ConsoleEnvSchema = z.object({
   /** Directory of the built front-end (default: <dist>/console/public). */
   CONSOLE_STATIC_DIR: z.string().optional(),
   /** TEST/DEV ONLY: GitHub API base URL override. Refused when NODE_ENV=production. */
-  GITHUB_API_BASE: z.url().optional(),
+  GITHUB_API_BASE: z
+    .url()
+    .transform((u) => u.replace(/\/+$/, ''))
+    .optional(),
   DRAIN_DELAY_MS: z.coerce.number().int().min(0).default(3000),
   SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().positive().default(15_000),
 });
