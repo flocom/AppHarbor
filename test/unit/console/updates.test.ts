@@ -78,6 +78,29 @@ describe('update helpers', () => {
     expect(worker).toMatchObject({ update_available: false, health: 'unknown', reported_at: null });
   });
 
+  it('does not take the deployer status schema number for an image version', () => {
+    // The deployer's own heartbeat (version: 1, apps, budget...) shares the `deployer` row with
+    // the keys the host updater merges in.
+    const [row] = updateRows([
+      {
+        component: 'deployer',
+        state: {
+          version: 1,
+          heartbeat_at: '2026-12-08T09:00:00Z',
+          current_version: '',
+          current_digest: D1,
+          health: 'healthy',
+        },
+        updated_at: NOW,
+      },
+    ]).filter((r) => r.component === 'deployer');
+    expect(row).toMatchObject({
+      current_version: null,
+      current_digest: 'sha256:aaaaaaaaaaaa',
+      health: 'healthy',
+    });
+  });
+
   it('describes the updater and redacts its log tail', () => {
     const v = updaterView(
       {

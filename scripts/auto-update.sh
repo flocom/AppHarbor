@@ -539,8 +539,12 @@ app_update() {
 
   # What changed?
   local todo=() besteffort=() proxy_recreate=0 caddy_reload_needed=0 budget_rerun=0 reasons=()
+  # Image each service runs before the roll: after a selective update (console job with a
+  # component list) the services of the app tier no longer all run OLD_ID.
+  local -A prev_img=()
   for svc in "${want[@]}"; do
     cid=$(container_of "$svc")
+    [[ -n $cid ]] && prev_img[$svc]=$(image_of_container "$cid")
     if is_control_plane "$svc" && already_unhealthy "$cid"; then
       besteffort+=("$svc")
       reasons+=("$svc already unhealthy (updated last, no rollback)")
@@ -657,7 +661,7 @@ app_update() {
     comp=$(comp_of_service "$svc")
     grep -q "^$comp	" "$RESULTS_FILE" 2>/dev/null && continue
     if printf '%s\n' "${done_list[@]}" | grep -qx "$svc"; then
-      result_add "$comp" updated "$(short "$OLD_ID") -> $(short "$NEW_ID")"
+      result_add "$comp" updated "$(short "${prev_img[$svc]:-$OLD_ID}") -> $(short "$NEW_ID")"
     else
       result_add "$comp" up-to-date "$(short "$NEW_ID")"
     fi
@@ -708,7 +712,7 @@ run_all() {
   fi
   # Refresh what the console shows for the app tier after an update.
   if [[ $check_only != 1 ]]; then
-    for comp in app-host worker; do
+    for comp in app-host worker deployer console; do
       printf '%s\n' "$@" | grep -qx "$comp" || continue
       check_app "$comp" >/dev/null 2>&1 && publish_component "$comp"
     done

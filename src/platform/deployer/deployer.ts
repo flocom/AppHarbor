@@ -1248,7 +1248,12 @@ export class Deployer {
     await this.db
       .insertInto('platform_status')
       .values({ component: DEPLOYER_STATUS_COMPONENT, state, updated_at: now() })
-      .onConflict((oc) => oc.column('component').doUpdateSet({ state, updated_at: now() }))
+      // Merge (top-level keys): the host updater writes its image/health keys into the same row.
+      .onConflict((oc) =>
+        oc
+          .column('component')
+          .doUpdateSet({ state: sql<string>`platform_status.state || excluded.state`, updated_at: now() }),
+      )
       .execute();
   }
 

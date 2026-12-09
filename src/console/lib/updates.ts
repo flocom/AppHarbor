@@ -131,7 +131,8 @@ export function updateRowView(
   const o = obj(row?.state);
   return {
     component,
-    current_version: str(o.current_version) ?? str(o.version),
+    // `version` alone may be a schema number (the deployer's own status shares its row): strings only.
+    current_version: str(o.current_version) ?? (typeof o.version === 'string' ? str(o.version) : null),
     current_digest: shortDigest(str(o.current_digest, 100)),
     available_version: str(o.available_version),
     available_digest: shortDigest(str(o.available_digest, 100)),
