@@ -1,20 +1,29 @@
 # CI, designed to run each check once and only when needed (saves Actions minutes):
 #   * runs on push only (a pull request from this repo is already covered by the push of its
-#     branch, so there is no second identical run); fork PRs are not built
+#     branch, so there is no second identical run); fork PRs are not built, and there is no
+#     pull_request_target trigger (no untrusted code ever runs with a write token)
 #   * a newer push to the same branch cancels the run still in progress for the older commit
 #   * changes that only touch docs (*.md, LICENSE, docs/) trigger nothing
-#   * the multi-arch image (slow: arm64 is emulated) is built only for the default branch and
-#     v* tags, after the tests pass; a v* tag reuses the tests already run on its commit
+#   * the multi-arch image (arm64 is emulated) is built only for the default branch and v*
+#     tags, after the tests pass; a v* tag reuses the tests already run on its commit
 #   * weekly (Monday): dependencies are updated within their semver ranges (only versions
 #     published at least 7 days ago), tested in the same run, committed straight to main (no
 #     branch, no pull request) and the image is rebuilt so it also gets the latest OS patches
 # Servers pick the image up with scripts/auto-update.sh (see README "Automatic updates").
 #
-# Image: ghcr.io/<owner>/appharbor (lowercased)
+# Supply chain: every action is pinned to a full commit SHA (the tag is in the comment);
+# dependency install scripts never run (npm ci --ignore-scripts); each job gets only the token
+# permissions it needs; untrusted values (branch names...) reach shell steps through `env:`,
+# never through ${{ }} inside a script.
+#
+# Image: ghcr.io/<owner>/appharbor (lowercased), pushed by digest first; the tags below are
+# only added once the vulnerability scan passed and the image is signed (cosign keyless), so a
+# tag never points at an unscanned or unsigned image, even if the run is cancelled midway.
 #   :latest          default branch
 #   :<branch>        default branch name (slashes become dashes)
 #   :sha-<short>     every published build
 #   :1.2.3, :1.2     git tags v1.2.3
+# Each image carries an SBOM and a SLSA provenance attestation (max mode) in its index.
 name: CI
 
 on:
@@ -25,11 +34,18 @@ on:
       - '**.md'
       - 'docs/**'
       - 'LICENSE'
+  schedule:
+    # Weekly dependency update + image rebuild (Monday 03:23 UTC; CodeQL runs at 04:17).
+    - cron: '23 3 * * 1'
   workflow_dispatch:
 
-permissions:
-  contents: read
+# Nothing by default; each job asks for what it needs.
+permissions: {}
 
+# One run per ref. A push to main while the weekly run is in progress cancels the weekly run:
+# that is safe at any point, because the dependency commit is only pushed after its tests
+# passed, a push that is not a fast-forward is rejected (main is never rewritten), and the
+# newer run tests and publishes a tree that contains everything.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -41,6 +57,8 @@ jobs:
     if: github.ref_type != 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
     outputs:
       deps_changed: ${{ steps.deps.outputs.changed }}
     services:
@@ -66,27 +84,32 @@ jobs:
           --health-timeout 3s
           --health-retries 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
 
-      - run: npm ci
+      - run: npm ci --ignore-scripts
 
       # Weekly run only: update dependencies, then everything below tests the updated tree.
       - name: Update dependencies (weekly)
         id: deps
         if: github.event_name == 'schedule'
         run: |
-          npm update --before="$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)"
+          npm update --ignore-scripts --before="$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)"
           if git diff --quiet -- package.json package-lock.json; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
             git diff --stat -- package.json package-lock.json
           fi
+
+      - name: Production dependencies have no known vulnerability
+        run: npm audit --omit=dev --audit-level=high
 
       - name: Lint
         run: npm run lint
@@ -115,12 +138,12 @@ jobs:
 
       - name: Shell scripts
         run: |
-          bash -n scripts/*.sh
-          shellcheck scripts/*.sh
+          bash -n scripts/*.sh scripts/lib/*.sh
+          shellcheck scripts/*.sh scripts/lib/*.sh docker/entrypoint-node.sh
 
       - name: Keep updated dependency files
         if: steps.deps.outputs.changed == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deps
           path: |
@@ -128,11 +151,13 @@ jobs:
             package-lock.json
           retention-days: 1
 
-  # Weekly run only: commit the tested dependency update directly to main.
+  # Weekly run only: commit the tested dependency update directly to main. If main moved in
+  # the meantime the push is rejected (not a fast-forward) and nothing changes: the next weekly
+  # run starts again from the new main.
   commit-deps:
     name: Commit dependency update
     needs: test
-    if: needs.test.outputs.deps_changed == 'true'
+    if: github.event_name == 'schedule' && needs.test.outputs.deps_changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -140,27 +165,35 @@ jobs:
     outputs:
       sha: ${{ steps.push.outputs.sha }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: deps
       - id: push
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Only the two dependency files may change.
+          if [[ -n $(git status --porcelain -- . ':!package.json' ':!package-lock.json') ]]; then
+            echo "::error::unexpected changes besides package.json / package-lock.json"; exit 1
+          fi
           git add package.json package-lock.json
           git commit -m "chore(deps): weekly dependency update (tested)"
-          git push origin HEAD:${{ github.ref_name }}
+          if ! git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"; then
+            echo "::error::push rejected (main moved since this run started, or the branch is protected); nothing was changed"
+            exit 1
+          fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   image:
     name: Build and push image
     needs: [test, commit-deps]
-    # Only what a server can deploy: the default branch and release tags.
+    # Only what a server can deploy: the default branch and release tags. On the weekly run the
+    # image is rebuilt even when there was no dependency change (OS patches of the base image),
+    # or when the dependency commit could not be pushed (then the current main is rebuilt).
     if: >-
       !cancelled() &&
       (needs.test.result == 'success' || (needs.test.result == 'skipped' && github.ref_type == 'tag')) &&
-      needs.commit-deps.result != 'failure' &&
       (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -169,29 +202,34 @@ jobs:
       packages: write
       id-token: write # keyless cosign signature (Sigstore), verified by scripts/auto-update.sh
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Weekly run: build the dependency-update commit that was just pushed.
           ref: ${{ needs.commit-deps.outputs.sha || github.sha }}
+          persist-credentials: false
 
       - name: Image name (lowercase) and built revision
         run: |
-          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/appharbor" >> "$GITHUB_ENV"
-          echo "REV=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          echo "REV_SHORT=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+          {
+            echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/appharbor"
+            echo "REV=$(git rev-parse HEAD)"
+            echo "REV_SHORT=$(git rev-parse --short=7 HEAD)"
+          } >> "$GITHUB_ENV"
 
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
           tags: |
@@ -202,17 +240,19 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
           labels: |
             org.opencontainers.image.title=appharbor
-            org.opencontainers.image.description=Shopify App Host (app-host, worker, budget)
+            org.opencontainers.image.description=Shopify App Host (app-host, worker, console, deployer, budget)
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ env.REV }}
 
+      # Pushed by digest only (no tag yet). The digest is the one cosign signs and the one the
+      # servers compare.
       - id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/arm64,linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          build-args: APP_VERSION=${{ env.REV_SHORT }}
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}
           cache-from: type=gha
@@ -220,20 +260,72 @@ jobs:
           provenance: mode=max
           sbom: true
 
-      # Block the release if the image has a fixable CRITICAL vulnerability.
-      - name: Vulnerability scan
-        uses: aquasecurity/trivy-action@v0.36.0
+      # Block the release on a fixable CRITICAL vulnerability, on both architectures.
+      # Escape hatch for a finding that cannot be fixed yet: .trivyignore (with an expiry date).
+      - name: Vulnerability scan (linux/amd64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_PLATFORM: linux/amd64
         with:
           image-ref: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
           severity: CRITICAL
           ignore-unfixed: true
+          trivyignores: .trivyignore
           exit-code: '1'
           format: table
 
-      - uses: sigstore/cosign-installer@v4.1.4
+      - name: Vulnerability scan (linux/arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_PLATFORM: linux/arm64
+        with:
+          image-ref: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          exit-code: '1'
+          format: table
+          skip-setup-trivy: true
 
-      # Servers refuse any image whose signature does not come from this workflow.
+      # Not blocking: fixable HIGH findings, for the record (they usually disappear with the next
+      # base-image rebuild, at the latest on the weekly run).
+      - name: Vulnerability report (HIGH, not blocking)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_PLATFORM: linux/amd64
+        with:
+          image-ref: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          severity: HIGH
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          exit-code: '0'
+          format: table
+          skip-setup-trivy: true
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # Servers refuse any image whose signature does not come from this workflow on the default
+      # branch (identity .../.github/workflows/ci.yml@refs/heads/main).
       - name: Sign image (keyless)
         run: cosign sign --yes "${IMAGE}@${DIGEST}"
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
+
+      # Only now do the tags move to the new digest (same index: the digest does not change).
+      - name: Publish the tags
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          args=()
+          while IFS= read -r tag; do
+            [[ -n $tag ]] && args+=(--tag "$tag")
+          done <<<"$TAGS"
+          docker buildx imagetools create "${args[@]}" "${IMAGE}@${DIGEST}"
+          got=$(docker buildx imagetools inspect "${IMAGE}:sha-${REV_SHORT}" --format '{{json .Manifest}}' | jq -r .digest)
+          if [[ $got != "$DIGEST" ]]; then
+            echo "::error::${IMAGE}:sha-${REV_SHORT} is ${got}, expected ${DIGEST}"
+            exit 1
+          fi
+          echo "published ${IMAGE}@${DIGEST} as:"
+          echo "$TAGS"

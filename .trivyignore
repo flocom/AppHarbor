@@ -1,0 +1,12 @@
+# Vulnerabilities the CI image scan (.github/workflows/ci.yml) must not block a release on.
+#
+# The scan blocks a release only on a CRITICAL finding that already has a fix. Use this file
+# only when that fix cannot be taken yet (for example the patched package is announced but the
+# base image has not been rebuilt with it), never to silence a finding for good:
+#   * one ID per line, followed by an expiry date: the entry stops applying on that date and the
+#     scan blocks again, so it is re-assessed (Trivy syntax: `exp:YYYY-MM-DD`);
+#   * a comment above it saying why, who decided and the tracking link.
+#
+# Example (keep commented out):
+# # zlib heap overflow, fixed in Debian but not in node:22-bookworm-slim yet (decided by <name>)
+# CVE-2026-00000 exp:2027-01-15

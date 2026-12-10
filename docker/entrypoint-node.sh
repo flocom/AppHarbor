@@ -48,7 +48,13 @@ if load_budget "$BUDGET_FILE"; then
   source_desc=$BUDGET_FILE
 else
   source_desc=defaults
-  echo "entrypoint-node: WARNING budget file $BUDGET_FILE not found, using fallback defaults" >&2
+  # Only the long-running roles care (a one-off command such as `node dist/cli/migrate.js`
+  # passes through unchanged and does not need the budget).
+  case $ROLE in
+    server | worker | console | deployer | docker-guard)
+      echo "entrypoint-node: WARNING budget file $BUDGET_FILE not found, using fallback defaults" >&2
+      ;;
+  esac
 fi
 
 APP_HOST_MAX_OLD_SPACE_MB=$(int_or "${APP_HOST_MAX_OLD_SPACE_MB:-}" 384)
