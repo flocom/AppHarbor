@@ -255,7 +255,7 @@ export class RedisAclProvisioner implements RedisProvisioner {
   }
 
   private connect(t: RedisTarget): Redis {
-    return new Redis({
+    const r = new Redis({
       host: t.host,
       port: t.port,
       username: this.username,
@@ -268,6 +268,10 @@ export class RedisAclProvisioner implements RedisProvisioner {
       connectionName: 'appharbor-deployer-acl',
       ...(this.tls ? { tls: {} } : {}),
     });
+    // Errors surface through the awaited commands; without a listener ioredis logs
+    // "Unhandled error event" (and a future ioredis could crash the process on it).
+    r.on('error', () => {});
+    return r;
   }
 
   private async onEachNode(fn: (r: Redis) => Promise<unknown>): Promise<string[]> {

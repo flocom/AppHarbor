@@ -422,6 +422,12 @@ services:
       - --log-level=warn
     volumes:
       - etcd-data:/var/lib/etcd
+      # The image is built on the postgres base, which declares VOLUME /var/lib/postgresql/data:
+      # cover it with a tiny tmpfs so each recreation does not leave an anonymous volume behind.
+      - type: tmpfs
+        target: /var/lib/postgresql/data
+        tmpfs:
+          size: 1m
     networks: [dcs]
     stop_grace_period: 20s
     healthcheck:
