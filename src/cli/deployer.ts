@@ -169,6 +169,10 @@ async function main() {
       networkPrefix: e.APPS_NETWORK_PREFIX,
       memBudgetMb: e.APPS_MEM_BUDGET_MB ?? 2048,
       selfContainer: process.env.DEPLOYER_SELF_CONTAINER || process.env.HOSTNAME || null,
+      reservedHostnames: [
+        new URL(e.PUBLIC_URL).hostname,
+        ...(e.CONSOLE_HOSTNAME ? [e.CONSOLE_HOSTNAME] : []),
+      ],
     },
   });
 

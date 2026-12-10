@@ -49,7 +49,13 @@ import {
   decryptEnvValue,
   getSetting,
 } from '../shared/secrets.js';
-import { SHA_RE, appContainerName, appImageRepo, appNetworkName } from '../shared/validation.js';
+import {
+  SHA_RE,
+  appContainerName,
+  appImageRepo,
+  appNetworkName,
+  isValidHostname,
+} from '../shared/validation.js';
 
 export type App = Selectable<DeployedAppsTable>;
 export type Deployment = Selectable<DeploymentsTable>;
@@ -86,6 +92,11 @@ export interface DeployerConfig {
   /** Container id/name of the deployer itself (joined to app networks to probe), null in tests. */
   selfContainer: string | null;
   jobPollMs?: number;
+  /**
+   * Hostnames served by the platform itself (PUBLIC_URL's host, CONSOLE_HOSTNAME): an app site
+   * for one of them would take precedence over the app-host / console sites in Caddy.
+   */
+  reservedHostnames?: string[];
   /** Deadline for downloading + extracting the source tarball (default: buildTimeoutMs). */
   sourceTimeoutMs?: number;
   statusIntervalMs?: number;
@@ -968,7 +979,15 @@ export class Deployer {
         .where('status', '!=', 'deleting')
         .execute();
       const containers = await this.rt.listAppContainers();
-      const routes: RouteEntry[] = apps.map((a) => {
+      const reserved = new Set((this.cfg.reservedHostnames ?? []).map((h) => h.toLowerCase()));
+      // One bad row must not take every app's routes down (renderAppsCaddy throws on it).
+      const routable = apps.filter((a) => {
+        const okHost = isValidHostname(a.hostname) && !reserved.has(a.hostname.toLowerCase());
+        if (!okHost)
+          this.log.error({ slug: a.slug, hostname: a.hostname }, 'refusing to route this hostname');
+        return okHost;
+      });
+      const routes: RouteEntry[] = routable.map((a) => {
         if (override && override.slug === a.slug)
           return { hostname: a.hostname, upstream: override.upstream };
         const c = containers.find(

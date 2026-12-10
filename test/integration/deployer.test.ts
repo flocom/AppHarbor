@@ -527,6 +527,22 @@ describe('deployer state machine', () => {
     await db.deleteFrom('deployed_apps').where('id', '=', b.id).execute();
   });
 
+  it('never routes a platform hostname (console / app-host) to an app', async () => {
+    const evil = await db
+      .insertInto('deployed_apps')
+      .values({ slug: 'hijack', name: 'hijack', repo_full_name: 'acme/hijack', hostname: 'host.apps.test' })
+      .returningAll()
+      .executeTakeFirstOrThrow();
+    const dr = await newDeployer({
+      config: { ...(await config()), reservedHostnames: ['HOST.apps.test', 'console.apps.test'] },
+    });
+    await dr.syncProxy();
+    expect(proxy.text).not.toContain('host.apps.test');
+    expect(proxy.text).toContain('shop-a.apps.test'); // the other apps keep their routes
+    await db.deleteFrom('deployed_apps').where('id', '=', evil.id).execute();
+    await d.syncProxy();
+  });
+
   it('cancels and requeues a running build on shutdown', async () => {
     gh.push('acme/shop-a', 'main', files());
     const slowBuild = rt.build.bind(rt);
