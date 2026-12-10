@@ -1,15 +1,44 @@
 import type { Context, MiddlewareHandler } from 'hono';
 import { randomUUID } from 'node:crypto';
+import { BlockList, isIP } from 'node:net';
 import type { Ctx } from '../../context.js';
 import type { HonoEnv } from '../types.js';
 import { logger } from '../../lib/logger.js';
 import { hitRateLimitFailOpen as hitRateLimit } from '../../lib/rate-limit.js';
 
+/** Docker / loopback / link-local ranges: hops of our own proxy chain, never a client. */
+const INTERNAL = new BlockList();
+INTERNAL.addSubnet('10.0.0.0', 8, 'ipv4');
+INTERNAL.addSubnet('172.16.0.0', 12, 'ipv4');
+INTERNAL.addSubnet('192.168.0.0', 16, 'ipv4');
+INTERNAL.addSubnet('127.0.0.0', 8, 'ipv4');
+INTERNAL.addSubnet('169.254.0.0', 16, 'ipv4');
+INTERNAL.addSubnet('100.64.0.0', 10, 'ipv4');
+INTERNAL.addSubnet('::1', 128, 'ipv6');
+INTERNAL.addSubnet('fc00::', 7, 'ipv6');
+INTERNAL.addSubnet('fe80::', 10, 'ipv6');
+
+const isInternal = (ip: string) => INTERNAL.check(ip, isIP(ip) === 6 ? 'ipv6' : 'ipv4');
+
+/**
+ * Client IP used as the rate-limit key. Behind Cloudflare Tunnel, CF-Connecting-IP is set (and
+ * overwritten) by Cloudflare's edge. Fallback: the RIGHTMOST public X-Forwarded-For entry (the
+ * one appended by the edge); the leftmost entries are whatever the client sent and are never
+ * trusted. Values that are not IP addresses are ignored.
+ */
 export function clientIp(c: Context): string {
-  // Behind Cloudflare Tunnel: CF-Connecting-IP is set by Cloudflare.
-  return (
-    c.req.header('cf-connecting-ip') ?? c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown'
-  );
+  const cf = c.req.header('cf-connecting-ip')?.trim();
+  if (cf && isIP(cf)) return cf;
+  const xff = c.req.header('x-forwarded-for');
+  if (xff) {
+    const hops = xff.split(',').map((h) => h.trim());
+    for (let i = hops.length - 1; i >= 0; i--) {
+      const h = hops[i]!;
+      if (!isIP(h)) break;
+      if (!isInternal(h)) return h;
+    }
+  }
+  return 'unknown';
 }
 
 export const requestContext: MiddlewareHandler<HonoEnv> = async (c, next) => {
