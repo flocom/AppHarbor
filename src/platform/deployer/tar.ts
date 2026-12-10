@@ -4,11 +4,15 @@
  * Reader: extracts an untrusted archive (a GitHub tarball) into a fresh directory and fails
  * closed on anything that could escape it:
  *   - absolute paths, ".." segments, NUL bytes, backslashes      -> the whole extraction fails
- *   - symlinks whose target is absolute or resolves outside the root -> fails
+ *   - symlinks whose target is absolute or resolves outside the root -> fails; resolution
+ *     follows the archive's other symlinks (a chain such as d -> ".", up -> "d/.." climbs
+ *     out of the root physically while looking contained lexically), loops fail too
  *   - symlinks are created only after every regular file is written, and never below another
  *     symlink, so nothing is ever written through a link
  *   - hard links, devices, FIFOs                                   -> skipped (warning)
- *   - total extracted size and entry count are capped
+ *   - total extracted size and entry count are capped; skipped entries and metadata are
+ *     charged to a budget of the same size (a gzip bomb of skipped entries costs nothing on
+ *     disk but unbounded CPU)
  *   - file modes are reduced to 0644 / 0755 (no setuid/setgid/sticky)
  *
  * Writer: streams a directory (the build context) as a tar, symlinks kept as symlinks.
@@ -176,6 +180,38 @@ export function symlinkTargetIsSafe(linkPath: string, target: string): boolean {
   return !(resolved === '..' || resolved.startsWith('../') || resolved.startsWith('/'));
 }
 
+/**
+ * Resolve `target` (relative, from the directory `fromDir`) inside the extraction root the way
+ * the kernel will, following the archive's symlinks (`links`: path -> target). Returns the
+ * resolved path components, or null when resolution leaves the root, is absolute or loops.
+ */
+function resolveInRoot(
+  links: Map<string, string>,
+  fromDir: string[],
+  target: string,
+  depth = 0,
+): string[] | null {
+  if (depth > 32 || !target || target.startsWith('/')) return null;
+  let cur = [...fromDir];
+  for (const seg of target.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') {
+      if (!cur.length) return null;
+      cur.pop();
+      continue;
+    }
+    cur.push(seg);
+    const t = links.get(cur.join('/'));
+    if (t !== undefined) {
+      cur.pop();
+      const r = resolveInRoot(links, cur, t, depth + 1);
+      if (!r) return null;
+      cur = r;
+    }
+  }
+  return cur;
+}
+
 async function assertNoSymlinkParents(root: string, rel: string): Promise<void> {
   const parts = rel.split('/');
   let cur = root;
@@ -199,6 +235,12 @@ export async function extractTar(
   const res: ExtractResult = { files: 0, dirs: 0, symlinks: 0, bytes: 0 };
   const links: { path: string; target: string }[] = [];
   let entries = 0;
+  let otherBytes = 0; // skipped entries and metadata (never written)
+  const charge = (n: number) => {
+    otherBytes += n;
+    if (otherBytes > opts.maxBytes)
+      throw new TarSecurityError(`archive metadata / skipped entries exceed ${opts.maxBytes} bytes`);
+  };
   let paxNext: Record<string, string> = {};
   let paxGlobal: Record<string, string> = {};
   let gnuName: string | undefined;
@@ -225,6 +267,7 @@ export async function extractTar(
 
     if (type === 'x' || type === 'g' || type === 'L' || type === 'K') {
       if (size > metaLimit) throw new TarSecurityError('oversized tar metadata entry');
+      charge(size);
       const data = (await reader.read(padded))!.subarray(0, size);
       if (type === 'x') paxNext = parsePax(data);
       else if (type === 'g') paxGlobal = { ...paxGlobal, ...parsePax(data) };
@@ -244,6 +287,7 @@ export async function extractTar(
     const rel = safeEntryPath(rawName, strip);
 
     if (rel === null) {
+      charge(size);
       await reader.skip(padded);
       continue;
     }
@@ -273,28 +317,46 @@ export async function extractTar(
       await mkdir(full, { recursive: true, mode: 0o755 });
       await assertNoSymlinkParents(root, `${rel}/x`);
       await reader.skip(padded);
+      charge(size);
       res.dirs++;
     } else if (type === '2') {
       if (!symlinkTargetIsSafe(rel, rawLink))
         throw new TarSecurityError(`symlink escapes the source tree: ${rel} -> ${rawLink}`);
       links.push({ path: rel, target: rawLink });
+      charge(size);
       await reader.skip(padded);
     } else {
       // '1' hard link, '3'/'4' devices, '6' FIFO, vendor types: never materialised.
       warn(`skipped unsupported archive entry type "${type}": ${rel}`);
+      charge(size);
       await reader.skip(padded);
     }
   }
 
+  // Which links will exist: the first one for a path not already taken by a file / directory.
+  const created = new Map<string, string>();
   for (const l of links) {
-    const full = within(l.path);
-    await mkdir(dirname(full), { recursive: true });
-    await assertNoSymlinkParents(root, l.path);
-    if (await lstat(full).catch(() => null)) {
+    if (created.has(l.path) || (await lstat(within(l.path)).catch(() => null))) {
       warn(`skipped duplicate archive entry: ${l.path}`);
       continue;
     }
-    await symlink(l.target, full);
+    created.set(l.path, l.target);
+  }
+  for (const p of created.keys()) {
+    const parts = p.split('/');
+    for (let i = 1; i < parts.length; i++)
+      if (created.has(parts.slice(0, i).join('/')))
+        throw new TarSecurityError(`archive entry below a symlink: ${p}`);
+  }
+  // Resolve every link through the others, as the kernel will: all of them must stay inside.
+  for (const [p, t] of created)
+    if (!resolveInRoot(created, p.split('/').slice(0, -1), t))
+      throw new TarSecurityError(`symlink escapes the source tree: ${p} -> ${t}`);
+  for (const [p, t] of created) {
+    const full = within(p);
+    await mkdir(dirname(full), { recursive: true });
+    await assertNoSymlinkParents(root, p);
+    await symlink(t, full);
     res.symlinks++;
   }
   return res;

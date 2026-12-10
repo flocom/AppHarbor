@@ -173,6 +173,62 @@ describe('tar', () => {
       }),
     ).rejects.toThrow(/limit|large|exceed/i);
   });
+  it('refuses symlink chains that escape through another symlink', async () => {
+    // Each target looks contained lexically ("d/.." is "."), but d -> "." is the root, so
+    // "d/.." physically is the root's PARENT; chaining climbs to "/" and reads/writes outside.
+    for (const entries of [
+      [
+        { path: 'r/d', link: '.' },
+        { path: 'r/up', link: 'd/..' },
+      ],
+      [
+        { path: 'r/up', link: 'a/d/../..' }, // order: the escaping link comes first
+        { path: 'r/a/' },
+        { path: 'r/a/d', link: '.' },
+      ],
+      [
+        { path: 'r/x', link: 'y' }, // loops are refused, not followed forever
+        { path: 'r/y', link: 'x/..' },
+      ],
+    ]) {
+      const dir = await tmp();
+      await expect(
+        extractTarGz(gz(tarFromEntries(entries)), {
+          dest: join(dir, 'src'),
+          stripComponents: 1,
+          maxBytes: 1 << 20,
+          maxEntries: 10,
+        }),
+      ).rejects.toThrow(TarSecurityError);
+    }
+    // Ordinary relative links (including through a link without climbing) still work.
+    const ok = await tmp();
+    const res = await extractTarGz(
+      gz(
+        tarFromEntries([
+          { path: 'r/lib/' },
+          { path: 'r/lib/a.js', content: 'a' },
+          { path: 'r/cur', link: 'lib' },
+          { path: 'r/a.js', link: 'cur/a.js' },
+          { path: 'r/lib/up', link: '../lib/a.js' },
+        ]),
+      ),
+      { dest: ok, stripComponents: 1, maxBytes: 1 << 20, maxEntries: 10 },
+    );
+    expect(res.symlinks).toBe(3);
+    expect(await readFile(join(ok, 'a.js'), 'utf8')).toBe('a');
+  });
+  it('charges skipped entries to the size budget (decompression bomb)', async () => {
+    const big = 64 * 1024;
+    const raw = Buffer.concat([
+      entryHeader('r/hard', big, '1' as '0', 0o644),
+      Buffer.alloc(big),
+      Buffer.alloc(1024),
+    ]);
+    await expect(
+      extractTarGz(gz(raw), { dest: await tmp(), stripComponents: 1, maxBytes: 1000, maxEntries: 10 }),
+    ).rejects.toThrow(TarSecurityError);
+  });
   it('round-trips a directory with an exclude filter', async () => {
     const src = await tmp();
     await mkdir(join(src, 'node_modules/x'), { recursive: true });

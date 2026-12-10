@@ -778,7 +778,10 @@ export class Deployer {
           port: app.port,
         });
         if (plan.generated) {
-          await writeFile(join(plan.contextDir, PLATFORM_DOCKERFILE), plan.generated, { mode: 0o644 });
+          // Never write through whatever the repository put at that path (a symlink, say).
+          const generatedPath = join(plan.contextDir, PLATFORM_DOCKERFILE);
+          await rm(generatedPath, { force: true, recursive: true });
+          await writeFile(generatedPath, plan.generated, { mode: 0o644, flag: 'wx' });
           dlog.write(
             'system',
             `no Dockerfile: building with the platform Node.js template (${PLATFORM_DOCKERFILE})`,
