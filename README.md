@@ -73,7 +73,7 @@ sudo scripts/install-slice.sh             # systemd slice: MemoryHigh 35%, Memor
 ```
 
 ```bash
-docker compose pull --ignore-buildable && docker compose build pg-1 && docker compose up -d --wait   # app image built by CI (ghcr.io/flocom/appharbor:latest)
+docker compose pull --ignore-buildable && docker compose pull budget && docker compose build pg-1 && docker compose up -d --wait   # app image built by CI (ghcr.io/flocom/appharbor:latest)
 ```
 
 Or build the app image from your checkout instead of pulling it (same image name, see `APP_IMAGE`):
@@ -490,7 +490,9 @@ retries with a fresh token.
 1. **VM**: Ampere A1 (ARM64), Ubuntu 22.04/24.04, Docker Engine + compose plugin
    (`docker info --format '{{.CgroupDriver}}'` should print `systemd` on cgroup v2). All images are
    multi-arch (`node:22-bookworm-slim`, `postgres:16-bookworm`, `redis:7-alpine`, `haproxy:3.2-alpine`,
-   `quay.io/coreos/etcd`, `caddy:2-alpine`, `cloudflare/cloudflared`) and pinned by digest.
+   `quay.io/coreos/etcd`, `caddy:2-alpine`, `cloudflare/cloudflared`). The platform images are pinned
+   by digest in `docker-compose.yml`; the Node base of the app image follows its tag and is refreshed
+   by the weekly CI rebuild.
    Recommended: `sudo sysctl -w vm.overcommit_memory=1` (persist it in `/etc/sysctl.d/`) for Redis.
 2. **No open port.** Keep the Oracle security list / iptables closed for HTTP(S); the compose file
    publishes no port.
@@ -572,11 +574,14 @@ logs that the migration is needed.
 The stack updates itself when a new version lands on GitHub, without interrupting traffic.
 
 ```
-git push ──► GitHub Actions (.github/workflows/ci.yml)
-               lint, format, typecheck, unit + integration tests (Postgres 16 / Redis 7)
-               └─ tests pass ──► docker buildx linux/arm64 + linux/amd64 ──► ghcr.io/<owner>/appharbor
-                                  tags: latest (default branch), <branch>, sha-<short>, v* semver
-                                  cosign keyless signature (GitHub OIDC identity of ci.yml)
+git push / weekly schedule ──► GitHub Actions (.github/workflows/ci.yml)
+               lint, format, typecheck, npm audit (prod deps), unit + integration tests (Postgres 16 / Redis 7)
+               └─ tests pass ──► docker buildx linux/arm64 + linux/amd64, pushed by digest only
+                                  (SBOM + provenance attestations attached)
+                                  ──► Trivy: CRITICAL on either architecture blocks the release
+                                  ──► cosign keyless signature of the digest (GitHub OIDC identity of ci.yml)
+                                  ──► only then the tags move: latest (default branch), <branch>,
+                                      sha-<short>, v* semver
 
 server: apphost-autoupdate.timer (every 5 min) ──► scripts/auto-update.sh
   1. git pull --ff-only (compose file / Caddyfile updates)  +  docker pull $APP_IMAGE
@@ -599,6 +604,13 @@ requests finish (`SHUTDOWN_TIMEOUT_MS`, 20 s; `stop_grace_period` is 40 s). Meas
 Docker daemon at 200 requests/s during a full blue → green → worker rollout and during a
 rolled-back rollout: 0 failed requests.
 
+Every Monday a scheduled CI run refreshes the npm dependencies (`npm update`, limited to releases
+published at least 7 days earlier), commits `package.json` / `package-lock.json` to the default
+branch when they changed and the tests pass, and rebuilds the image so it picks up the latest
+`node:22-bookworm-slim` patches. A CRITICAL vulnerability without a fix can be accepted
+temporarily in `.trivyignore`; every entry must carry an `exp:YYYY-MM-DD` date, after which the
+scan blocks again.
+
 **One-time setup**
 
 1. Let the server pull the image: make the package public (GitHub → your profile → Packages →
@@ -610,7 +622,8 @@ rolled-back rollout: 0 failed requests.
    ```
 
 2. Choose what to follow in `.env` (see `.env.example`): `APP_IMAGE=ghcr.io/<owner>/appharbor:latest`
-   (default branch) or `:<branch>`; `UPDATE_SOURCE=git` instead builds on the server from
+   (default branch). Follow `:latest` or `:main`: images built from another branch or a `v*` tag carry
+   a signature with that ref's identity, which `auto-update.sh` refuses by design; `UPDATE_SOURCE=git` instead builds on the server from
    `git pull` (no registry needed, slower on a small VM).
 3. Install the timer:
 
@@ -852,7 +865,7 @@ console; runtime logs (last 500 lines, redacted) are refreshed every 15 s.
 
 ### 4. Limits and behaviour
 
-- Containers: read-only root filesystem (+ `/tmp` tmpfs of `DEPLOYER_APP_TMPFS_MB`), non-root
+- Containers: read-only root filesystem (+ `/tmp` tmpfs, 128 MB by default), non-root
   (`10001:10001`, or `1000:1000` when the image declares `USER node`; root is never used), all
   capabilities dropped, `no-new-privileges`, PID limit, memory = memory+swap limit, CPU quota,
   `init`, log rotation, no published port, no Docker socket, no host mount.

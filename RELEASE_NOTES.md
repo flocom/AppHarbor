@@ -1,3 +1,13 @@
+## Unreleased: CI, image and supply-chain hardening
+
+- **The weekly dependency update now runs.** The workflow had no `schedule` trigger, so the Monday job never started. It runs every Monday at 03:23 UTC, only takes npm releases published at least 7 days earlier, commits `package.json` / `package-lock.json` only when the tests pass, and rebuilds the image (fresh `node:22-bookworm-slim` patches) even when no dependency changed.
+- **Tags move only after the scan and the signature.** The image is pushed by digest, scanned by Trivy for **both** `linux/amd64` and `linux/arm64` (a CRITICAL finding blocks the release), signed with cosign, and only then tagged (`latest`, branch, `sha-<short>`, `v*`). Before, the tags were published first, so a server could pull an image that later failed the scan. SBOM and provenance attestations are attached. A CRITICAL finding without a fix can be accepted in `.trivyignore`, only with an `exp:` date.
+- **Least privilege in CI:** no default token permissions, each job gets only what it needs; every action is pinned to a commit SHA (with its version in a comment) and upgraded off the deprecated Node 20 runtime; checkouts do not keep the token except in the job that commits; `npm ci --ignore-scripts`; `npm audit --omit=dev --audit-level=high` blocks the pipeline.
+- **Image:** the image carries the commit it was built from (`APP_VERSION`, was always `dev`); `TZ=UTC` and `NODE_ENV=production` are set; the Dockerfile no longer pulls the `dockerfile:1.7` frontend from Docker Hub.
+- **Entrypoint:** the "budget file not found" warning is no longer printed for one-off commands (CLI tools run through the image).
+- **Dependencies:** `jose`, `@simplewebauthn/server`, `@simplewebauthn/browser` and `croner` held back to releases older than 7 days.
+- **Docs:** new `SECURITY.md` (how to report a vulnerability, threat model summary). README: Quick start also pulls the app image explicitly (`docker compose pull budget`), servers must follow `:latest` / `:main` (images from other refs are signed with another identity and refused by the updater), the Node base image is tracked by tag (not by digest) and refreshed weekly.
+
 ## Unreleased: integration of the HA data layer, the console and the deployer
 
 One stack: Patroni / etcd / Redis Sentinel / HAProxy, two Caddy proxies, two cloudflared connectors, blue/green app-host, worker, `console`, `deployer` and `docker-guard`.
