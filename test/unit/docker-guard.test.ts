@@ -132,6 +132,11 @@ describe('docker-guard policy', () => {
     ],
     ['swap left to the daemon default', (b: Body) => delete b.HostConfig.MemorySwap],
     ['no log rotation', (b: Body) => (b.HostConfig.LogConfig = { Type: 'json-file', Config: {} })],
+    // Go nil vs empty slice: [] removes the default /proc and /sys masks (verified on dockerd 29).
+    ['masked paths emptied', (b: Body) => (b.HostConfig.MaskedPaths = [])],
+    ['read-only paths emptied', (b: Body) => (b.HostConfig.ReadonlyPaths = [])],
+    ['masked paths emptied (case variant)', (b: Body) => (b.HostConfig.maskedpaths = [])],
+    ['read-only paths null', (b: Body) => (b.HostConfig.READONLYPATHS = null)],
   ])('denies the case-variant / nested bypass: %s', async (_n, mut) => {
     expect((await create(mut)).allow).toBe(false);
   });

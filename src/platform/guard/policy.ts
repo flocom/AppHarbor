@@ -141,6 +141,9 @@ const HOST_CONFIG_KEYS = new Set([
   'AutoRemove',
 ]);
 
+/** HostConfig keys whose mere presence changes behaviour, even with an "empty" value. */
+const PRESENCE_FORBIDDEN = new Set(['MASKEDPATHS', 'READONLYPATHS']);
+
 const CREATE_KEYS = new Set([
   'Image',
   'User',
@@ -201,6 +204,10 @@ export async function validateCreate(
   if (!isObj(hc)) return deny('HostConfig is required');
   const badHc = onlyKeys(hc, HOST_CONFIG_KEYS, 'HostConfig');
   if (badHc) return deny(badHc);
+  // Go tells a nil slice from an empty one: "MaskedPaths": [] (any case variant) is not "absent",
+  // it REMOVES the default masks over /proc and /sys (verified on dockerd 29). Refuse the key.
+  for (const k of Object.keys(hc))
+    if (PRESENCE_FORBIDDEN.has(k.toUpperCase())) return deny(`HostConfig.${k} is not allowed`);
   if (hc.Privileged) return deny('privileged containers are not allowed');
   const mem = Number(hc.Memory);
   if (!Number.isInteger(mem) || mem < 32 * 1048576 || mem > cfg.maxMemoryMb * 1048576)

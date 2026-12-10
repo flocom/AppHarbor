@@ -9,7 +9,15 @@ import type { Logger } from '../../lib/logger.js';
 import { decide, needsBody, type GuardConfig, type GuardLookup } from './policy.js';
 
 const MAX_JSON_BODY = 1024 * 1024;
-const VERSION_PREFIX_RE = /^\/v1\.\d{1,3}(?=\/)/;
+const VERSION_PREFIX_RE = /^\/v1\.(\d{1,3})(?=\/)/;
+/** Oldest API version forwarded: older ones keep legacy semantics (e.g. a HostConfig on start). */
+const MIN_API_MINOR = 40;
+/**
+ * Body media types forwarded. dockerd (Go net/http) also reads form FIELDS from a body sent as
+ * application/x-www-form-urlencoded or multipart/form-data, so a form body would carry
+ * parameters the query checks never saw (POST /build with networkmode=host, remote=...).
+ */
+const BODY_MEDIA_TYPES = new Set(['application/json', 'application/x-tar', 'application/tar']);
 const HOP_BY_HOP = new Set([
   'connection',
   'keep-alive',
@@ -112,7 +120,15 @@ export function createGuardServer(opts: {
       return reject(res, 400, 'invalid request URL');
     }
     if (req.headers.upgrade) return reject(res, 403, 'connection upgrades (attach / exec) are not allowed');
-    const versionPrefix = VERSION_PREFIX_RE.exec(url.pathname)?.[0] ?? '';
+    const vm = VERSION_PREFIX_RE.exec(url.pathname);
+    if (vm && Number(vm[1]) < MIN_API_MINOR) return reject(res, 400, `API version 1.${vm[1]} is too old`);
+    const ct = req.headers['content-type'];
+    if (ct !== undefined && !BODY_MEDIA_TYPES.has(ct.split(';')[0]!.trim().toLowerCase())) {
+      opts.log.warn({ method, path: url.pathname, contentType: ct }, 'docker-guard denied request');
+      req.resume();
+      return reject(res, 415, 'unsupported Content-Type (form bodies are not allowed)');
+    }
+    const versionPrefix = vm?.[0] ?? '';
     const path = url.pathname.slice(versionPrefix.length) || '/';
     let raw: Buffer | undefined;
     let body: unknown;
