@@ -13,15 +13,32 @@ export interface LogLine {
   line: string;
 }
 
-/** Each entry is either a plain string or a JSON line {"ts","stream","line"}. */
+const isoOrNull = (v: unknown): string | null => {
+  if (typeof v !== 'string' && typeof v !== 'number') return null;
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+};
+
+/** The deployer's format (src/platform/shared/runtime-logs.ts): "<ISO-8601> <stdout|stderr> <line>". */
+const DEPLOYER_LINE_RE = /^(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:?\d{2})?) (stdout|stderr) ([\s\S]*)$/;
+
+/**
+ * Entries are untrusted app output: the deployer's "<ts> <stream> <line>" strings, JSON lines
+ * {"ts","stream","line"}, or anything else (shown as plain text). Never throws.
+ */
 export function parseAppLogEntry(raw: string): LogLine {
   const s = raw.length > 16_384 ? raw.slice(0, 16_384) + '…' : raw;
+  const m = DEPLOYER_LINE_RE.exec(s);
+  if (m) {
+    const ts = isoOrNull(m[1]);
+    if (ts) return { ts, stream: m[2]!, line: redactLine(m[3]!) };
+  }
   if (s.startsWith('{')) {
     try {
       const o = JSON.parse(s) as Record<string, unknown>;
       if (o && typeof o === 'object' && typeof o.line === 'string') {
         return {
-          ts: typeof o.ts === 'string' || typeof o.ts === 'number' ? new Date(o.ts).toISOString() : null,
+          ts: isoOrNull(o.ts),
           stream: typeof o.stream === 'string' && /^[a-z]{1,16}$/.test(o.stream) ? o.stream : 'stdout',
           line: redactLine(o.line),
         };
@@ -33,9 +50,7 @@ export function parseAppLogEntry(raw: string): LogLine {
   return { ts: null, stream: 'stdout', line: redactLine(s) };
 }
 
-export function appLogsKey(slug: string): string {
-  return `applogs:${slug}`;
-}
+export { appLogsKey } from '../../platform/shared/runtime-logs.js';
 
 // ---- component health (platform_status.state is free-form jsonb) ----
 

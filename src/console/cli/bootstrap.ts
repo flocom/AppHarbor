@@ -7,7 +7,9 @@
  * The link (https://CONSOLE_HOSTNAME/enroll#code=...) is valid 15 minutes, single use, and only
  * for that email: the browser must still pass Cloudflare Access as that email, then registers a
  * passkey. The code is 32 random bytes; only its SHA-256 is stored (Redis, 15 min TTL).
- * Running it again for an existing admin issues a new link (passkey recovery from the server shell).
+ * Running it again for an existing admin issues a new link (passkey recovery from the server shell,
+ * e.g. every passkey lost): it also clears that email's failed-attempt lockout. A disabled admin is
+ * refused unless --enable is given (recovery when nobody can sign in to re-enable it).
  */
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -15,10 +17,15 @@ import { resolve } from 'node:path';
 import { createDb } from '../../db/client.js';
 import { createRedis } from '../../lib/redis.js';
 import { loadConsoleEnv } from '../env.js';
-import { createEnrollment, ENROLL_TTL_S } from '../lib/store.js';
+import { clearFailures, createEnrollment, ENROLL_TTL_S } from '../lib/store.js';
 import { displayNameSchema, emailSchema } from '../lib/validation.js';
 
-export async function bootstrapAdmin(opts: { email: string; name: string; source?: NodeJS.ProcessEnv }) {
+export async function bootstrapAdmin(opts: {
+  email: string;
+  name: string;
+  enable?: boolean;
+  source?: NodeJS.ProcessEnv;
+}) {
   const env = loadConsoleEnv(opts.source ?? process.env);
   const email = emailSchema.parse(opts.email);
   const name = displayNameSchema.parse(opts.name);
@@ -30,14 +37,23 @@ export async function bootstrapAdmin(opts: { email: string; name: string; source
       .select(['id', 'disabled_at'])
       .where('email', '=', email)
       .executeTakeFirst();
-    if (existing?.disabled_at)
-      throw new Error(`admin ${email} is disabled; re-enable it from the console first`);
+    let reenabled = false;
+    if (existing?.disabled_at) {
+      if (!opts.enable)
+        throw new Error(
+          `admin ${email} is disabled; re-enable it from the console, or run again with --enable`,
+        );
+      await db.updateTable('admin_users').set({ disabled_at: null }).where('id', '=', existing.id).execute();
+      reenabled = true;
+    }
     let created = false;
     if (!existing) {
       await db.insertInto('admin_users').values({ email, display_name: name }).execute();
       created = true;
     }
     const code = await createEnrollment(redis, email, 'cli');
+    // Recovery must not be blocked by an earlier lockout of this email.
+    await clearFailures(redis, email);
     await db
       .insertInto('audit_log')
       .values({
@@ -45,11 +61,18 @@ export async function bootstrapAdmin(opts: { email: string; name: string; source
         shop_domain: null,
         actor: 'cli',
         action: created ? 'admin.bootstrap' : 'admin.bootstrap_reenroll',
-        details: JSON.stringify({ email }),
+        details: JSON.stringify({ email, reenabled }),
         ip: null,
       })
       .execute();
-    return { email, created, link: `${env.origin}/enroll#code=${code}`, code, ttlSeconds: ENROLL_TTL_S };
+    return {
+      email,
+      created,
+      reenabled,
+      link: `${env.origin}/enroll#code=${code}`,
+      code,
+      ttlSeconds: ENROLL_TTL_S,
+    };
   } finally {
     redis.disconnect();
     await db.destroy();
@@ -58,20 +81,24 @@ export async function bootstrapAdmin(opts: { email: string; name: string; source
 
 async function main() {
   const { values } = parseArgs({
-    options: { email: { type: 'string' }, name: { type: 'string' } },
+    options: { email: { type: 'string' }, name: { type: 'string' }, enable: { type: 'boolean' } },
     strict: true,
   });
   if (!values.email) {
-    console.error('usage: console:bootstrap --email you@example.com --name "Your Name"');
+    console.error('usage: console:bootstrap --email you@example.com [--name "Your Name"] [--enable]');
     process.exit(2);
   }
-  const res = await bootstrapAdmin({ email: values.email, name: values.name ?? values.email.split('@')[0]! });
+  const res = await bootstrapAdmin({
+    email: values.email,
+    name: values.name ?? values.email.split('@')[0]!,
+    enable: values.enable === true,
+  });
   console.log(
     [
       '',
       res.created
         ? `Admin ${res.email} created.`
-        : `Admin ${res.email} already exists: new enrollment link issued.`,
+        : `Admin ${res.email} already exists${res.reenabled ? ' (re-enabled)' : ''}: new enrollment link issued.`,
       '',
       `One-time enrollment link (valid ${res.ttlSeconds / 60} minutes, single use, only for ${res.email}):`,
       '',
