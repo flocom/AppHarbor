@@ -237,6 +237,7 @@ export class Deployer {
     if (this.deps.redisAcl)
       this.loops.push(loop('redis-acl', 300_000, () => this.deps.redisAcl!.reapplyAll()));
     this.loops.push(loop('build-cache', 6 * 3600_000, () => this.rt.pruneBuildCache()));
+    this.loops.push(loop('deployment-logs', 6 * 3600_000, () => this.pruneDeploymentLogs()));
   }
 
   /** Graceful stop: running builds are cancelled and their jobs requeued; deploy phases finish. */
@@ -991,6 +992,25 @@ export class Deployer {
       for (const t of img.tags) await this.rt.removeImage(t);
       if (!img.tags.length) await this.rt.removeImage(img.id);
     }
+  }
+
+  /**
+   * deployment_logs grows with every deploy (up to 20k lines each, auto deploys on every push):
+   * keep the logs of the `keep` most recent deployments of each app, and of its live one.
+   */
+  async pruneDeploymentLogs(keep = 25): Promise<void> {
+    const r = await sql`
+      DELETE FROM deployment_logs l
+      USING (
+        SELECT id FROM (
+          SELECT d.id, row_number() OVER (PARTITION BY d.app_id ORDER BY d.created_at DESC, d.id DESC) AS rn
+          FROM deployments d
+          WHERE NOT EXISTS (SELECT 1 FROM deployed_apps a WHERE a.current_deployment_id = d.id)
+        ) ranked
+        WHERE rn > ${keep}
+      ) old
+      WHERE l.deployment_id = old.id`.execute(this.db);
+    if (r.numAffectedRows) this.log.info({ lines: Number(r.numAffectedRows) }, 'pruned old deployment logs');
   }
 
   // ---------------------------------------------------------------- delete

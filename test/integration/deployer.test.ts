@@ -481,6 +481,52 @@ describe('deployer state machine', () => {
     expect((await app(a.id)).status).toBe('live');
   });
 
+  it('keeps deployment logs of the most recent deployments only (bounded table)', async () => {
+    const b = await addApp('logs-b');
+    const ids: string[] = [];
+    for (let i = 0; i < 30; i++) {
+      const dep = await db
+        .insertInto('deployments')
+        .values({
+          app_id: b.id,
+          commit_sha: 'e'.repeat(40),
+          trigger: 'auto',
+          requested_by: 'x',
+          status: 'failed',
+          created_at: sql<Date>`now() - make_interval(mins => ${60 - i})`,
+        })
+        .returning('id')
+        .executeTakeFirstOrThrow();
+      ids.push(dep.id);
+      await db
+        .insertInto('deployment_logs')
+        .values({ deployment_id: dep.id, seq: 1, stream: 'system', line: `l${i}` })
+        .execute();
+    }
+    // The oldest one is live: its logs are always kept.
+    await db
+      .updateTable('deployed_apps')
+      .set({ current_deployment_id: ids[0]! })
+      .where('id', '=', b.id)
+      .execute();
+    await d.pruneDeploymentLogs(25);
+    const kept = await db
+      .selectFrom('deployment_logs')
+      .select('deployment_id')
+      .where('deployment_id', 'in', ids)
+      .execute();
+    expect(kept.length).toBe(26);
+    expect(kept.map((k) => k.deployment_id)).toContain(ids[0]);
+    expect(kept.map((k) => k.deployment_id)).not.toContain(ids[1]);
+    await db
+      .updateTable('deployed_apps')
+      .set({ current_deployment_id: null })
+      .where('id', '=', b.id)
+      .execute();
+    await db.deleteFrom('deployments').where('app_id', '=', b.id).execute();
+    await db.deleteFrom('deployed_apps').where('id', '=', b.id).execute();
+  });
+
   it('cancels and requeues a running build on shutdown', async () => {
     gh.push('acme/shop-a', 'main', files());
     const slowBuild = rt.build.bind(rt);
