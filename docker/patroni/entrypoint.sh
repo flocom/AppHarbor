@@ -65,6 +65,15 @@ work_mem=$(int_or "${PG_WORK_MEM_MB:-}" 4)
 maintenance_work_mem=$(int_or "${PG_MAINTENANCE_WORK_MEM_MB:-}" 64)
 max_connections=$(int_or "${PG_MAX_CONNECTIONS:-}" 100)
 max_worker_processes=$(int_or "${PG_MAX_WORKER_PROCESSES:-}" 4)
+# PostgreSQL 16 reserved_connections: slots only roles granted pg_use_reserved_connections (the
+# platform's apphost and platform_admin, post-bootstrap.sh / the updater) may use, so deployed
+# apps (CONNECTION LIMIT 20 per role) can never take every slot and lock the platform out.
+# ~20% of max_connections, 5..20, and always leaving room: superuser_reserved_connections (3) +
+# reserved_connections must stay below max_connections or PostgreSQL refuses to start.
+reserved_connections=$(int_or "${PG_RESERVED_CONNECTIONS:-}" $((max_connections / 5)))
+((reserved_connections > 20)) && reserved_connections=20
+((reserved_connections < 5)) && reserved_connections=5
+((reserved_connections + 3 + 10 > max_connections)) && reserved_connections=$((max_connections > 18 ? max_connections - 13 : 0))
 parallel_per_gather=$((max_worker_processes / 2))
 ((parallel_per_gather > 2)) && parallel_per_gather=2
 retention_full=$(int_or "${BACKUP_RETENTION_FULL:-}" 2)
@@ -75,7 +84,7 @@ retention_full=$(int_or "${BACKUP_RETENTION_FULL:-}" 2)
 max_slot_wal_keep=$(int_or "${PG_MAX_SLOT_WAL_KEEP_SIZE_MB:-}" 4096)
 case ${PG_SYNC_MODE:-on} in off | false | 0) sync_mode=false ;; *) sync_mode=true ;; esac
 
-log "resource budget source=$src shared_buffers_mb=$shared_buffers max_connections=$max_connections work_mem_mb=$work_mem sync_mode=$sync_mode"
+log "resource budget source=$src shared_buffers_mb=$shared_buffers max_connections=$max_connections reserved_connections=$reserved_connections work_mem_mb=$work_mem sync_mode=$sync_mode"
 
 umask 077
 mkdir -p "$RUN_DIR" "$BR_DIR" "$SPOOL_DIR"
@@ -240,6 +249,7 @@ ${client_hba}
     effective_io_concurrency: 200
     idle_in_transaction_session_timeout: 300000
     max_slot_wal_keep_size: ${max_slot_wal_keep}MB
+    reserved_connections: ${reserved_connections}
     tcp_keepalives_idle: 30
     tcp_keepalives_interval: 10
     tcp_keepalives_count: 3

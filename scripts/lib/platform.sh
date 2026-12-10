@@ -937,6 +937,11 @@ SELECT 'GRANT appharbor_apps TO platform_admin WITH ADMIN OPTION'
  WHERE EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'platform_admin')
    AND NOT EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid JOIN pg_roles u ON u.oid = m.member
                     WHERE g.rolname = 'appharbor_apps' AND u.rolname = 'platform_admin' AND m.admin_option) \gexec
+SELECT format('GRANT pg_use_reserved_connections TO %I', r.rolname)
+  FROM pg_roles r
+ WHERE r.rolname IN ('apphost', 'platform_admin')
+   AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pg_use_reserved_connections')
+   AND NOT pg_has_role(r.rolname, 'pg_use_reserved_connections', 'MEMBER') \gexec
 SQL
 }
 
@@ -995,6 +1000,7 @@ platform_run() {
 storage_alerts() {
   local row='' failed='' last_failed='' last_ok='' failing=f wal_mb='' msgs=() json docker_root free_pct='' m
   local q='' q_at='' q_reason='' q_epoch dcs_repair=null
+  local n info used='' maxm='' redis_pct='' redis_json=null
   row=$(PSQL_TIMEOUT=15 psql_leader 2>/dev/null <<'SQL'
 SET log_statement = 'none';
 SELECT failed_count,
@@ -1032,8 +1038,25 @@ SQL
       dcs_repair="{\"at\":$(json_str "$q_at"),\"reason\":$(json_str "$q_reason")}"
     fi
   fi
+  # Redis runs with maxmemory-policy noeviction (rate-limit counters and sessions must never be
+  # evicted) and there is no per-app quota: at maxmemory EVERY write fails, for the platform as
+  # well as for the apps. Alert early (ALERT_REDIS_MEM_PCT, default 80) on the master.
+  for n in redis-1 redis-2; do
+    [[ -n $(container_of "$n") ]] || continue
+    info=$(redis_cli_node "$n" INFO memory 2>/dev/null; redis_cli_node "$n" INFO replication 2>/dev/null)
+    grep -q '^role:master' <<<"$info" || continue
+    used=$(sed -n 's/^used_memory:\([0-9]*\).*/\1/p' <<<"$info")
+    maxm=$(sed -n 's/^maxmemory:\([0-9]*\).*/\1/p' <<<"$info")
+    if [[ $used =~ ^[0-9]+$ && $maxm =~ ^[0-9]+$ ]] && ((maxm > 0)); then
+      redis_pct=$((used * 100 / maxm))
+      redis_json="{\"node\":$(json_str "$n"),\"used_mb\":$((used / 1048576)),\"max_mb\":$((maxm / 1048576)),\"used_pct\":$redis_pct}"
+      ((redis_pct >= ${ALERT_REDIS_MEM_PCT:-80})) &&
+        msgs+=("Redis uses ${redis_pct}% of its maxmemory on $n ($((used / 1048576)) of $((maxm / 1048576)) MB): at 100% every write fails (noeviction), platform included; find the app filling it (redis-cli --bigkeys) or raise the memory budget")
+    fi
+    break
+  done
   for m in "${msgs[@]}"; do err "storage alert: $m"; done
-  json="{\"storage_checked_at\":$(json_str "$(ts)"),\"wal_archive\":{\"failing\":$(json_bool "$([[ $failing == t ]] && echo 1)"),\"failed_count\":${failed:-null},\"last_failed_at\":$(json_str "$last_failed"),\"last_archived_at\":$(json_str "$last_ok"),\"pg_wal_mb\":${wal_mb:-null}},\"disk_free_pct\":${free_pct:-null},\"dcs_repair\":$dcs_repair"
+  json="{\"storage_checked_at\":$(json_str "$(ts)"),\"wal_archive\":{\"failing\":$(json_bool "$([[ $failing == t ]] && echo 1)"),\"failed_count\":${failed:-null},\"last_failed_at\":$(json_str "$last_failed"),\"last_archived_at\":$(json_str "$last_ok"),\"pg_wal_mb\":${wal_mb:-null}},\"disk_free_pct\":${free_pct:-null},\"dcs_repair\":$dcs_repair,\"redis_memory\":$redis_json"
   if ((${#msgs[@]})); then
     json+=",\"health\":\"failing\",\"error\":$(json_str "$(printf '%s; ' "${msgs[@]}")")}"
   else
