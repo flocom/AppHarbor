@@ -3,6 +3,7 @@ import { buildUnconfiguredApp } from '../../../src/console/app.js';
 import { guardRedis, RedisUnavailableError } from '../../../src/console/lib/redis-guard.js';
 import { parseAppLogEntry } from '../../../src/console/lib/status.js';
 import { isUpdaterPaused } from '../../../src/console/lib/updates.js';
+import { staticRoutes } from '../../../src/console/static.js';
 import {
   branchSchema,
   createAppSchema,
@@ -109,5 +110,18 @@ describe('unconfigured console (e.g. CF_ACCESS_AUD missing)', () => {
       expect(res.headers.get('content-security-policy')).toContain("default-src 'none'");
       expect(res.headers.get('x-frame-options')).toBe('DENY');
     }
+  });
+});
+
+describe('static assets', () => {
+  it('are never stored by a shared cache (the console sits behind Access)', async () => {
+    const app = staticRoutes({
+      index: '<!doctype html>',
+      assets: new Map([['app-abc.js', { body: Buffer.from('x'), type: 'text/javascript' }]]),
+    });
+    const res = await app.request('/assets/app-abc.js');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('private, max-age=31536000, immutable');
+    expect((await app.request('/')).headers.get('cache-control')).toBe('no-store');
   });
 });

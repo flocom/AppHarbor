@@ -784,6 +784,25 @@ invited from Settings. The console gets only what it needs from `.env` (its data
 URLs, `TOKEN_ENCRYPTION_KEYS`, the Access settings): never the PostgreSQL superuser, replication
 or `platform_admin` passwords.
 
+### Recovery and degraded modes
+
+- **All passkeys lost, locked out, or the only admin disabled**: from the server shell,
+  `docker compose exec console node dist/console/cli/bootstrap.js --email you@example.com`
+  issues a new one-time enrollment link for that existing admin and clears its failed-attempt
+  lockout; add `--enable` to re-enable a disabled admin. Old passkeys can then be removed from
+  Settings. Shell access to the server is the only way in: nothing in the browser can do this.
+- **Lockout**: 5 failed passkey attempts lock that email for 30 s, doubling up to 1 hour; the
+  counter resets after 15 minutes without failure.
+- **Redis unavailable**: pages backed by PostgreSQL keep working; signing in, step-up, live logs
+  and enrollment answer `503 service_unavailable` within 2 seconds (fail closed) instead of
+  hanging. The per-IP rate limit is skipped meanwhile (Cloudflare Access still applies).
+- **Cloudflare certs endpoint slow or down**: the last good Access keys keep being used; they are
+  refreshed in the background and refetched at most every 30 s on an unknown key id.
+- **Invalid configuration** (e.g. `CF_ACCESS_AUD` empty): the container stays healthy so the rest
+  of the stack starts and updates normally, but every request except `/healthz` gets
+  `503 console_not_configured`; the reason is in `docker compose logs console`.
+- **Sessions**: dead sessions (12 h lifetime, 30 min idle) are deleted hourly; at most 10 per admin.
+
 Local development: `npm run console:dev` with `NODE_ENV=development`, `CONSOLE_DEV_INSECURE_NO_ACCESS=1`, `CONSOLE_DEV_ACCESS_EMAIL=you@example.com` and `CONSOLE_DEV_ORIGIN=http://localhost:3100` (all three are refused when `NODE_ENV=production`), and `npm run build:console-web` for the front-end.
 
 ## Deploying your Shopify apps (Netlify-like)

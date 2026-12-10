@@ -17,6 +17,11 @@ let onLoggedOut: () => void = () => undefined;
 export function setLoggedOutHandler(fn: () => void) {
   onLoggedOut = fn;
 }
+/** Called when the Cloudflare Access session is gone (the page must be reloaded to sign in). */
+let onAccessExpired: () => void = () => undefined;
+export function setAccessExpiredHandler(fn: () => void) {
+  onAccessExpired = fn;
+}
 
 async function raw<T>(method: Method, path: string, body?: unknown): Promise<T> {
   const res = await fetch(`/api${path}`, {
@@ -29,7 +34,12 @@ async function raw<T>(method: Method, path: string, body?: unknown): Promise<T> 
       ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    // An expired Cloudflare Access session answers with a redirect to the Access login page:
+    // following it cross-origin would only produce an opaque "Failed to fetch".
+    redirect: 'manual',
   });
+  if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400))
+    throw new ApiError(401, 'access_expired');
   const text = await res.text();
   let data: Record<string, unknown>;
   try {
@@ -64,6 +74,12 @@ export async function api<T = Record<string, unknown>>(
       return raw<T>(method, path, body);
     }
     if (e instanceof ApiError && e.status === 401 && e.code === 'login_required') onLoggedOut();
+    if (
+      e instanceof ApiError &&
+      e.status === 401 &&
+      (e.code === 'access_expired' || e.code === 'unauthorized')
+    )
+      onAccessExpired();
     throw e;
   }
 }
@@ -104,6 +120,13 @@ const MESSAGES: Record<string, string> = {
   update_in_progress: 'An update job is already queued or running.',
   updater_paused: 'The updater is paused. Use "Update anyway" to override.',
   unknown_component: 'Unknown component.',
+  access_expired: 'Your Cloudflare Access session has expired. Reload the page to sign in again.',
+  service_unavailable: 'A platform service (Redis) is unavailable right now. Try again in a moment.',
+  console_not_configured: 'The console is not configured yet (see the server logs).',
+  app_deleting: 'This app is being deleted.',
+  passkey_exists: 'This passkey is already registered.',
+  too_many_env_vars: 'Too many environment variables (200 at most).',
+  step_up_required: 'Confirm with your passkey to continue.',
 };
 
 export function errorMessage(e: unknown): string {

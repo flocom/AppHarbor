@@ -43,6 +43,7 @@ export function useData<T>(load: () => Promise<T>, deps: unknown[], interval = 0
   const [loading, setLoading] = useState(true);
   const loadRef = useRef(load);
   loadRef.current = load;
+  const inflight = useRef(false);
   const reload = useCallback(async () => {
     try {
       const d = await loadRef.current();
@@ -59,7 +60,12 @@ export function useData<T>(load: () => Promise<T>, deps: unknown[], interval = 0
     void reload();
     if (!interval) return;
     const t = setInterval(() => {
-      if (document.visibilityState === 'visible') void reload();
+      // Paused while the tab is hidden; never stack polls behind a slow answer.
+      if (document.visibilityState !== 'visible' || inflight.current) return;
+      inflight.current = true;
+      void reload().finally(() => {
+        inflight.current = false;
+      });
     }, interval);
     return () => clearInterval(t);
   }, deps);

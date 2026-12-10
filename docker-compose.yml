@@ -757,6 +757,9 @@ services:
   # Same image; the `console` entrypoint role caps the heap (CONSOLE_MAX_OLD_SPACE_MB, from
   # budget.env) and the pg pool (CONSOLE_PG_POOL_MAX, default 3). Explicit environment: the
   # console never sees the Shopify client secrets nor the database superuser passwords.
+  # With an invalid configuration (e.g. CF_ACCESS_AUD not set yet) the console stays healthy but
+  # answers 503 to everything except /healthz and logs why: it never blocks `up --wait` or the
+  # rolling updates of the other services. Nothing depends on the console's health.
   # ===========================================================================
   console:
     <<: [*app-image, *hardening]

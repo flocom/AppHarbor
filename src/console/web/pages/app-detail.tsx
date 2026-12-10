@@ -340,6 +340,10 @@ export function BuildLog({ slug, deployment }: { slug: string; deployment: Deplo
     let stop = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = async () => {
+      if (document.visibilityState === 'hidden') {
+        timer = setTimeout(tick, 2000);
+        return;
+      }
       try {
         const r = await get<{ status: string; done: boolean; lines: LogLine[]; next_after: number }>(
           `/apps/${slug}/deployments/${deployment.id}/logs?after=${after.current}&limit=1000`,

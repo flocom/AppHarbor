@@ -69,7 +69,12 @@ export function accountRoutes(ctx: ConsoleCtx) {
         transports: reg.transports,
         name: input.name,
       })
-      .execute();
+      .execute()
+      .catch((e: unknown) => {
+        // The same authenticator credential registered twice (another admin's or a retry).
+        if ((e as { code?: string }).code === '23505') fail(409, 'passkey_exists');
+        throw e;
+      });
     await audit(ctx, c, 'passkey.add', { name: input.name, credential: reg.credentialId.slice(0, 16) });
     return c.json({ ok: true }, 201);
   });

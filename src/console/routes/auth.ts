@@ -261,7 +261,12 @@ export function authRoutes(ctx: ConsoleCtx) {
         name: input.name ?? 'passkey',
         last_used_at: ctx.now(),
       })
-      .execute();
+      .execute()
+      .catch((e: unknown) => {
+        // The same authenticator credential registered twice (another admin's or a retry).
+        if ((e as { code?: string }).code === '23505') fail(409, 'passkey_exists');
+        throw e;
+      });
     await clearFailures(ctx.redis, email);
     await createSession(ctx, c, user.id);
     c.set('user', { id: user.id, email: user.email, display_name: user.display_name });
