@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { Ctx } from '../../context.js';
 import type { HonoEnv } from '../types.js';
 import { logger } from '../../lib/logger.js';
-import { hitRateLimit } from '../../lib/rate-limit.js';
+import { hitRateLimitFailOpen as hitRateLimit } from '../../lib/rate-limit.js';
 
 export function clientIp(c: Context): string {
   // Behind Cloudflare Tunnel: CF-Connecting-IP is set by Cloudflare.
