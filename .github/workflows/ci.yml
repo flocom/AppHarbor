@@ -169,6 +169,38 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: deps
+      # The artifact comes from a job that ran the freshly updated (untrusted) dependencies:
+      # one of them could have rewritten package.json (scripts run by the image build) or
+      # pointed the lockfile at another tarball. Only version changes of the same packages,
+      # fetched from the npm registry under their own name with an integrity hash, get through.
+      - name: Dependency files only carry version changes
+        run: |
+          git show HEAD:package.json > "$RUNNER_TEMP/old-package.json"
+          cat > "$RUNNER_TEMP/check-deps.cjs" <<'EOF'
+          const fs = require('node:fs');
+          const [oldPath, newPath, lockPath] = process.argv.slice(2);
+          const oldPkg = JSON.parse(fs.readFileSync(oldPath, 'utf8'));
+          const newPkg = JSON.parse(fs.readFileSync(newPath, 'utf8'));
+          const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+          const FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies'];
+          const errors = [];
+          const rest = (p) => JSON.stringify({ ...p, ...Object.fromEntries(FIELDS.map((f) => [f, null])) });
+          if (rest(oldPkg) !== rest(newPkg)) errors.push('package.json changed outside the dependency fields');
+          for (const f of FIELDS) {
+            const names = (p) => Object.keys(p[f] ?? {}).sort().join(',');
+            if (names(oldPkg) !== names(newPkg)) errors.push(`package.json ${f}: the set of packages changed`);
+          }
+          for (const [key, e] of Object.entries(lock.packages ?? {})) {
+            if (key === '' || e.link) continue;
+            const name = e.name ?? key.slice(key.lastIndexOf('node_modules/') + 'node_modules/'.length);
+            const want = `https://registry.npmjs.org/${name}/-/${name.split('/').pop()}-${e.version}.tgz`;
+            if (e.resolved !== want) errors.push(`${key}: resolved ${e.resolved}, expected ${want}`);
+            if (!/^sha512-/.test(e.integrity ?? '')) errors.push(`${key}: no sha512 integrity`);
+          }
+          for (const m of errors.slice(0, 50)) console.log(`::error::${m}`);
+          process.exit(errors.length ? 1 : 0);
+          EOF
+          node "$RUNNER_TEMP/check-deps.cjs" "$RUNNER_TEMP/old-package.json" package.json package-lock.json
       - id: push
         run: |
           git config user.name "github-actions[bot]"
