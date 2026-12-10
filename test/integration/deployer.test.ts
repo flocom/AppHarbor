@@ -408,8 +408,18 @@ describe('deployer state machine', () => {
       })
       .returning('id')
       .executeTakeFirstOrThrow();
+    // Interrupted mid-switch: the proxy already routes to the container being removed.
+    proxy.text = proxy.text.replace('appharbor-app-shop-a-green', 'appharbor-app-shop-a-blue');
+    const routedAtRemoval: string[] = [];
+    const realRemove = rt.removeContainer.bind(rt);
+    rt.removeContainer = async (id) => {
+      routedAtRemoval.push(proxy.text);
+      return realRemove(id);
+    };
     const d2 = await newDeployer();
     await d2.reconcile();
+    rt.removeContainer = realRemove;
+    for (const t of routedAtRemoval) expect(t).toContain('appharbor-app-shop-a-green:3000');
     expect((await rt.listAppContainers()).map((c) => c.name)).toEqual(['appharbor-app-shop-a-green']);
     expect(rt.networks.has('appnet-ghost')).toBe(false);
     expect(

@@ -1195,16 +1195,25 @@ export class Deployer {
       apps.filter((a) => !a.deleted_at && a.status !== 'deleting').map((a) => [a.slug, a]),
     );
     const containers = await this.rt.listAppContainers();
+    const orphans: AppContainer[] = [];
     for (const c of containers) {
       const app = active.get(c.slug);
       const keep = app && app.current_deployment_id && c.deploymentId === app.current_deployment_id;
-      if (keep) {
-        if (c.state !== 'running') {
-          this.log.warn({ container: c.name }, 'live container not running; starting it');
-          await this.rt.startContainer(c.id).catch((e) => this.log.error({ err: errMsg(e) }, 'start failed'));
-        }
+      if (!keep) {
+        orphans.push(c);
         continue;
       }
+      if (c.state !== 'running') {
+        this.log.warn({ container: c.name }, 'live container not running; starting it');
+        await this.rt.startContainer(c.id).catch((e) => this.log.error({ err: errMsg(e) }, 'start failed'));
+      }
+    }
+    // Interrupted mid-switch, the proxies may still route to a container the database does not
+    // consider live: point them back at the live containers BEFORE removing anything.
+    await this.syncProxy().catch((e) =>
+      this.log.error({ err: errMsg(e) }, 'proxy sync before orphan cleanup failed'),
+    );
+    for (const c of orphans) {
       this.log.warn({ container: c.name }, 'removing orphan app container');
       await this.rt.stopContainer(c.id, 5).catch(() => undefined);
       await this.rt.removeContainer(c.id).catch((e) => this.log.error({ err: errMsg(e) }, 'remove failed'));
