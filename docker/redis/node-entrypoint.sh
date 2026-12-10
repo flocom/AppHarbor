@@ -5,7 +5,13 @@
 # Role at start-up (the generated config lives on tmpfs, so a restart never trusts stale state):
 #   1. ask the Sentinels who the master is (the authority once the cluster has run);
 #   2. otherwise ask the peer node whether it is a master;
-#   3. otherwise (first boot) REDIS_INITIAL_MASTER (redis-1) is the master.
+#   3. otherwise (cold start: first boot, or every Redis container restarted at once, e.g. after a
+#      power loss) the node with the FRESHEST data wins: each node starts read-only and pointing
+#      nowhere ("holding"), publishes the mtime of its persistence files, and both pick the same
+#      winner (newest files; within 2 s, or no answer from the peer within 60 s:
+#      REDIS_INITIAL_MASTER, redis-1, resp. the node that is up). A fixed default would let a
+#      redis-1 that was down for hours become master and wipe the newer data of redis-2 (seen in
+#      the cold-start chaos test).
 # A node that is not the master starts as a replica of it, so a returning old master can never
 # accept writes next to the new one.
 #
@@ -84,9 +90,11 @@ if [ -z "$master" ]; then
     fi
   done
 fi
+cold=0
 if [ -z "$master" ]; then
+  cold=1
   master=$INITIAL_MASTER
-  how="first boot default"
+  how="cold start"
 fi
 # Sentinel may answer with an IP if it ever saw one: map it back to our own name.
 case $master in
@@ -152,7 +160,12 @@ maxmemory-policy noeviction
 tcp-keepalive 30
 timeout 0
 EOF
-if [ "$master" != "$NODE_NAME" ]; then
+if [ "$cold" = 1 ]; then
+  # Holding: replica of nothing reachable (keeps its data, accepts no client writes through
+  # HAProxy, which only routes to role:master); writable locally for the freshness key only.
+  printf 'replicaof 127.0.0.1 1\nreplica-read-only no\n' >>"$CONF"
+  role="holding (cold start: electing the node with the freshest data)"
+elif [ "$master" != "$NODE_NAME" ]; then
   printf 'replicaof %s 6379\n' "$master" >>"$CONF"
   role="replica of $master"
 else
@@ -161,4 +174,74 @@ fi
 chmod 0600 "$CONF"
 
 log "starting as $role ($how); maxmemory=${maxmemory}mb policy=noeviction budget=$src"
-exec redis-server "$CONF"
+[ "$cold" = 1 ] || exec redis-server "$CONF"
+
+# --- cold start election ----------------------------------------------------------------------
+# Freshness = newest mtime of the persistence files, taken BEFORE the server starts (the server
+# then writes to them). A replica appends the replication stream to its own AOF, so both nodes
+# of a healthy pair are within a second of each other; a node that was down is older.
+fresh=0
+for f in /data/appendonlydir/* /data/dump.rdb; do
+  [ -f "$f" ] || continue
+  t=$(stat -c %Y "$f" 2>/dev/null || echo 0)
+  [ "$t" -gt "$fresh" ] && fresh=$t
+done
+redis-server "$CONF" &
+pid=$!
+trap 'kill -TERM "$pid" 2>/dev/null' TERM INT
+lcli() { rcli 127.0.0.1 6379 "$REDIS_PASSWORD" "$@"; }
+i=0
+until lcli INFO persistence | grep -q '^loading:0'; do
+  i=$((i + 1))
+  kill -0 "$pid" 2>/dev/null || break
+  [ $i -lt 600 ] || break
+  sleep 1
+done
+# Left to expire (never deleted): the peer may still be reading it after this node decided.
+lcli SET __apphost:freshness "$fresh" EX 120 >/dev/null || true
+winner=
+why=
+i=0
+while [ -z "$winner" ] && [ $i -lt 60 ] && kill -0 "$pid" 2>/dev/null; do
+  for n in $NODES; do
+    [ "$n" = "$NODE_NAME" ] && continue
+    pinfo=$(rcli "$n" 6379 "$REDIS_PASSWORD" INFO replication | tr -d '\r')
+    if printf '%s\n' "$pinfo" | grep -q '^role:master'; then
+      winner=$n why="$n is already master"
+      break
+    fi
+    if printf '%s\n' "$pinfo" | grep -qx "master_host:$NODE_NAME"; then
+      winner=$NODE_NAME why="$n already chose this node"
+      break
+    fi
+    pf=$(rcli "$n" 6379 "$REDIS_PASSWORD" GET __apphost:freshness | tr -d '\r')
+    case $pf in '' | *[!0-9]*) continue ;; esac
+    if [ "$fresh" -gt $((pf + 2)) ]; then
+      winner=$NODE_NAME why="newest data ($fresh vs $n $pf)"
+    elif [ "$pf" -gt $((fresh + 2)) ]; then
+      winner=$n why="$n has newer data ($pf vs $fresh)"
+    else
+      winner=$INITIAL_MASTER why="same freshness ($fresh vs $n $pf): default"
+    fi
+    break
+  done
+  [ -n "$winner" ] || sleep 1
+  i=$((i + 1))
+done
+[ -n "$winner" ] || { winner=$NODE_NAME why="no peer answered within 60 s"; }
+if [ "$winner" = "$NODE_NAME" ]; then
+  lcli CONFIG SET replica-read-only yes >/dev/null || true
+  lcli REPLICAOF NO ONE >/dev/null || true
+  log "cold start: master ($why)"
+else
+  lcli CONFIG SET replica-read-only yes >/dev/null || true
+  lcli REPLICAOF "$winner" 6379 >/dev/null || true
+  log "cold start: replica of $winner ($why)"
+fi
+# The server is a child of this shell: wait for it (a stop request interrupts `wait`).
+rc=0
+while kill -0 "$pid" 2>/dev/null; do
+  rc=0
+  wait "$pid" || rc=$?
+done
+exit $rc

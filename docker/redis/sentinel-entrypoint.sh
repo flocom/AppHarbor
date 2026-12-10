@@ -52,6 +52,21 @@ if [ -z "$master" ]; then
     fi
   done
 fi
+# Cold start (no Sentinel knows, no node is master yet): the nodes elect the one with the
+# freshest data (node-entrypoint.sh) within ~60 s. Wait for that result rather than monitoring a
+# fixed default, which would leave Sentinel watching a node that ends up a replica.
+i=0
+while [ -z "$master" ] && [ $i -lt 90 ]; do
+  for n in $NODES; do
+    if rcli "$n" 6379 "$REDIS_PASSWORD" INFO replication | grep -q '^role:master'; then
+      master=$n
+      how="node $n reports role:master (after ${i}s)"
+      break
+    fi
+  done
+  [ -n "$master" ] || sleep 1
+  i=$((i + 1))
+done
 if [ -z "$master" ]; then
   master=$INITIAL_MASTER
   how="first boot default"
