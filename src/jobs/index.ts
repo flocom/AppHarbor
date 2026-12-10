@@ -5,8 +5,8 @@ import { consolidateUsage, deleteByPattern } from '../services/usage.js';
 import { enforceQuota } from '../services/quota.js';
 import { listInstalledShops } from '../services/shops.js';
 import { refreshSubscription } from '../services/subscriptions.js';
-import { processPendingGdpr } from '../services/gdpr.js';
-import { retryWebhookEvents } from '../services/webhooks.js';
+import { GDPR_TOPICS, processPendingGdpr } from '../services/gdpr.js';
+import { MAX_ATTEMPTS, retryWebhookEvents } from '../services/webhooks.js';
 import { audit } from '../services/audit.js';
 
 /** Every 15 min: Redis counters -> usage_daily / usage_monthly (today + yesterday). */
@@ -84,13 +84,41 @@ export async function maintenanceJob(ctx: Ctx) {
   return { gdpr, webhooks };
 }
 
-/** Daily: retention of processed webhook rows (non-GDPR) after 30 days. */
-export async function retentionJob(ctx: Ctx) {
-  const r = await ctx.db
-    .deleteFrom('webhook_events')
-    .where('status', '=', 'done')
-    .where('topic', 'not in', ['customers/data_request', 'customers/redact', 'shop/redact'])
-    .where('received_at', '<', new Date(ctx.now().getTime() - 30 * 86400_000))
-    .executeTakeFirst();
-  return { webhookEventsDeleted: Number(r.numDeletedRows) };
+/**
+ * Daily: retention of webhook rows (non-GDPR) after 30 days: processed ones, and dead-lettered
+ * ones (failed MAX_ATTEMPTS times, never retried again) which would otherwise pile up forever.
+ * Deleted in small batches (oldest first, by primary key) so no statement holds thousands of row
+ * locks or runs for long; compliance deliveries are kept (minimised) as the legal record.
+ */
+export async function retentionJob(ctx: Ctx, opts: { batchSize?: number; maxBatches?: number } = {}) {
+  const batchSize = opts.batchSize ?? 1_000;
+  const maxBatches = opts.maxBatches ?? 10_000;
+  const cutoff = new Date(ctx.now().getTime() - 30 * 86400_000);
+  let deleted = 0;
+  let batches = 0;
+  while (batches < maxBatches) {
+    const r = await ctx.db
+      .deleteFrom('webhook_events')
+      .where('id', 'in', (eb) =>
+        eb
+          .selectFrom('webhook_events')
+          .select('id')
+          .where('received_at', '<', cutoff)
+          .where('topic', 'not in', [...GDPR_TOPICS])
+          .where((w) =>
+            w.or([
+              w('status', '=', 'done'),
+              w.and([w('status', '=', 'failed'), w('attempts', '>=', MAX_ATTEMPTS)]),
+            ]),
+          )
+          .orderBy('id')
+          .limit(batchSize),
+      )
+      .executeTakeFirst();
+    const n = Number(r.numDeletedRows);
+    batches++;
+    deleted += n;
+    if (n < batchSize) break;
+  }
+  return { webhookEventsDeleted: deleted, batches };
 }

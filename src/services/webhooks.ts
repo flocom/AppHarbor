@@ -9,7 +9,7 @@ import { enforceQuota } from './quota.js';
 import { blockedKey } from './usage.js';
 
 export const HANDLED_TOPICS = new Set(['app/uninstalled', 'app_subscriptions/update', ...GDPR_TOPICS]);
-const MAX_ATTEMPTS = 10;
+export const MAX_ATTEMPTS = 10;
 
 /** Insert a delivery; returns null when it is a duplicate (same app + event id + topic). */
 export async function storeWebhookEvent(
