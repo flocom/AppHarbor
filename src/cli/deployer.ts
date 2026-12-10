@@ -46,17 +46,66 @@ async function main() {
     await sleep(5000);
   }
 
-  const lockClient = new pg.Client({
-    connectionString: e.DATABASE_URL,
-    application_name: 'appharbor-deployer-lock',
-  });
-  await lockClient.connect();
+  // The advisory lock lives as long as its session. A failover (Patroni switchover) or a network
+  // blip ends the session: without an 'error' listener the process would crash on an uncaught
+  // 'error' event, and a standby could take the lock while this instance keeps working. So the
+  // lock is re-taken on a new session; if another instance got it in between, this one exits
+  // (its running work is failed/requeued by the new holder's startup reconciliation).
+  const lockSession = async (): Promise<pg.Client> => {
+    const c = new pg.Client({
+      connectionString: e.DATABASE_URL,
+      application_name: 'appharbor-deployer-lock',
+      keepAlive: true,
+      connectionTimeoutMillis: 10_000,
+    });
+    c.on('error', () => undefined); // handled through 'end' below
+    await c.connect();
+    return c;
+  };
+  const tryLock = async (c: pg.Client) =>
+    (await c.query<{ ok: boolean }>('select pg_try_advisory_lock($1) as ok', [LOCK_KEY])).rows[0]?.ok ===
+    true;
+  let lockClient: pg.Client;
   for (let i = 0; ; i++) {
-    const r = await lockClient.query<{ ok: boolean }>('select pg_try_advisory_lock($1) as ok', [LOCK_KEY]);
-    if (r.rows[0]?.ok) break;
+    try {
+      lockClient = await lockSession();
+      if (await tryLock(lockClient)) break;
+      await lockClient.end().catch(() => undefined);
+    } catch (err) {
+      logger.warn({ err: (err as Error).message }, 'lock session failed; retrying');
+    }
     if (i % 6 === 0) logger.info('another deployer holds the lock; standing by');
     await sleep(10_000);
   }
+  let stoppingLock = false;
+  const keepLock = (c: pg.Client) =>
+    c.once('end', () => {
+      if (stoppingLock) return;
+      logger.warn('advisory lock session ended; taking the lock again');
+      void (async () => {
+        const deadline = Date.now() + 120_000;
+        while (Date.now() < deadline && !stoppingLock) {
+          try {
+            const n = await lockSession();
+            if (await tryLock(n)) {
+              lockClient = n;
+              keepLock(n);
+              logger.info('advisory lock taken again');
+              return;
+            }
+            await n.end().catch(() => undefined);
+            logger.fatal('another deployer took the advisory lock; exiting');
+            process.exit(1);
+          } catch {
+            await sleep(2000);
+          }
+        }
+        if (stoppingLock) return;
+        logger.fatal('could not take the advisory lock again; exiting');
+        process.exit(1);
+      })();
+    });
+  keepLock(lockClient!);
 
   const ring = keyRingFrom(e.TOKEN_ENCRYPTION_KEYS);
   const redis = createRedis(e.REDIS_URL);
@@ -130,6 +179,7 @@ async function main() {
     logger.info({ running_jobs: deployer.busy }, 'deployer shutting down');
     clearInterval(hb);
     await deployer.stop(50_000);
+    stoppingLock = true;
     await Promise.allSettled([pgProv?.close(), lockClient.end(), db.destroy(), redis.quit()]);
     process.exit(0);
   };

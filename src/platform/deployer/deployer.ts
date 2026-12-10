@@ -86,6 +86,8 @@ export interface DeployerConfig {
   /** Container id/name of the deployer itself (joined to app networks to probe), null in tests. */
   selfContainer: string | null;
   jobPollMs?: number;
+  /** Deadline for downloading + extracting the source tarball (default: buildTimeoutMs). */
+  sourceTimeoutMs?: number;
   statusIntervalMs?: number;
   healthIntervalMs?: number;
 }
@@ -284,7 +286,9 @@ export class Deployer {
           : null;
       const run: RunningJob = { job, appId, ac: new AbortController(), requeue: false };
       this.running.set(job.id, run);
-      void this.runJob(run).finally(() => this.running.delete(job.id));
+      void this.runJob(run)
+        .catch((e) => this.log.error({ job_id: job.id, err: errMsg(e) }, 'job bookkeeping failed'))
+        .finally(() => this.running.delete(job.id));
     }
   }
 
@@ -304,20 +308,42 @@ export class Deployer {
       }
     }
     if (status === 'queued') {
-      await this.db
-        .updateTable('platform_jobs')
-        .set({ status: 'queued', started_at: null })
-        .where('id', '=', job.id)
-        .execute();
+      await this.persist(log, () =>
+        this.db
+          .updateTable('platform_jobs')
+          .set({ status: 'queued', started_at: null })
+          .where('id', '=', job.id)
+          .execute(),
+      );
       log.info('job requeued (shutdown)');
       return;
     }
-    await this.db
-      .updateTable('platform_jobs')
-      .set({ status, finished_at: now(), result: JSON.stringify(result) })
-      .where('id', '=', job.id)
-      .execute();
+    await this.persist(log, () =>
+      this.db
+        .updateTable('platform_jobs')
+        .set({ status, finished_at: now(), result: JSON.stringify(result) })
+        .where('id', '=', job.id)
+        .execute(),
+    );
     log[status === 'done' ? 'info' : 'warn']({ result }, 'job finished');
+  }
+
+  /**
+   * Record a job's outcome even across a database outage longer than the pool's failover retry
+   * window: a job must never stay 'running' while this process lives (the app stays busy, so no
+   * other job of it starts meanwhile). On shutdown we give up; the next start fails the job.
+   */
+  private async persist(log: Logger, write: () => Promise<unknown>): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await write();
+        return;
+      } catch (e) {
+        if (this.stopping) throw e;
+        log.error({ err: errMsg(e), attempt }, 'could not record the job outcome; retrying');
+        await sleep(Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5)), this.stopAc.signal);
+      }
+    }
   }
 
   private async dispatch(run: RunningJob): Promise<Record<string, unknown> | void> {
@@ -759,14 +785,7 @@ export class Deployer {
       const started = Date.now();
       try {
         dlog.write('system', `fetching ${app.repo_full_name}@${sha.slice(0, 12)}`);
-        const tgz = await this.deps.github.tarball(app.repo_full_name, sha, token, this.cfg.maxTarballBytes);
-        const ex = await extractTarGz(tgz, {
-          dest: join(dir, 'src'),
-          stripComponents: 1,
-          maxBytes: this.cfg.maxSourceBytes,
-          maxEntries: 200_000,
-          onWarning: (w) => dlog.write('system', w),
-        });
+        const ex = await this.fetchSource(app, sha, token, join(dir, 'src'), opts.signal, dlog);
         dlog.write('system', `source extracted: ${ex.files} files, ${Math.round(ex.bytes / 1024)} KiB`);
         this.checkSignal(opts.signal);
         const plan = await planBuild({
@@ -809,6 +828,49 @@ export class Deployer {
         await rm(dir, { recursive: true, force: true }).catch(() => undefined);
       }
     });
+  }
+
+  /**
+   * Download and extract the tarball under one deadline: socket timeouts only catch silence,
+   * not a body that trickles forever, and a stuck download would hold a build slot for good.
+   */
+  private async fetchSource(
+    app: App,
+    sha: string,
+    token: string,
+    dest: string,
+    signal: AbortSignal,
+    dlog: DeploymentLog,
+  ) {
+    const timeoutMs = this.cfg.sourceTimeoutMs ?? this.cfg.buildTimeoutMs;
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+    let tgz: Readable | null = null;
+    const onAbort = () =>
+      tgz?.destroy(
+        new Error(
+          signal.aborted ? 'cancelled' : `source download timed out after ${Math.round(timeoutMs / 1000)} s`,
+        ),
+      );
+    deadline.addEventListener('abort', onAbort, { once: true });
+    try {
+      tgz = await this.deps.github.tarball(app.repo_full_name, sha, token, this.cfg.maxTarballBytes);
+      if (deadline.aborted) onAbort();
+      return await extractTarGz(tgz, {
+        dest,
+        stripComponents: 1,
+        maxBytes: this.cfg.maxSourceBytes,
+        maxEntries: 200_000,
+        onWarning: (w) => dlog.write('system', w),
+      });
+    } catch (e) {
+      if (signal.aborted) throw new Cancelled();
+      if (deadline.aborted)
+        throw new Error(`source download timed out after ${Math.round(timeoutMs / 1000)} s`, { cause: e });
+      throw e;
+    } finally {
+      deadline.removeEventListener('abort', onAbort);
+      tgz?.destroy();
+    }
   }
 
   private async waitHealthy(app: App, id: string, network: string, signal: AbortSignal, dlog: DeploymentLog) {
@@ -1188,8 +1250,43 @@ export class Deployer {
     if (this.deps.pg) this.status.warnings = await this.deps.pg.audit();
   }
 
+  /**
+   * Jobs / deployments marked running in the database that this process is not running (a
+   * bookkeeping write that never landed): fail them instead of leaving them running forever.
+   * Only one deployer is active (advisory lock), so anything not in this.running is stale.
+   */
+  private async failStaleWork(): Promise<void> {
+    const ids = [...this.running.keys()];
+    const busyApps = [...this.running.values()].map((r) => r.appId).filter((a): a is string => !!a);
+    const grace = sql<Date>`now() - interval '5 minutes'`;
+    const jobs = await this.db
+      .updateTable('platform_jobs')
+      .set({
+        status: 'failed',
+        finished_at: now(),
+        result: JSON.stringify({ error: 'lost by the deployer (no longer running)' }),
+      })
+      .where('status', '=', 'running')
+      .where('kind', 'in', [...DEPLOYER_JOB_KINDS])
+      .where('started_at', '<', grace)
+      .where(sql<boolean>`NOT (id::text = ANY(${sql.val(ids)}::text[]))`)
+      .returning('id')
+      .execute();
+    const deps = await this.db
+      .updateTable('deployments')
+      .set({ status: 'failed', finished_at: now(), error: 'interrupted (lost by the deployer)' })
+      .where('status', 'in', ['building', 'deploying'])
+      .where(sql<boolean>`coalesce(started_at, created_at) < ${grace}`)
+      .where(sql<boolean>`NOT (app_id::text = ANY(${sql.val(busyApps)}::text[]))`)
+      .returning('id')
+      .execute();
+    if (jobs.length || deps.length)
+      this.log.warn({ jobs: jobs.length, deployments: deps.length }, 'failed stale running work');
+  }
+
   /** Periodic: health of dependencies, proxy attachment of live app networks, status row. */
   async tick(): Promise<void> {
+    await this.failStaleWork().catch((e) => this.log.error({ err: errMsg(e) }, 'stale work sweep failed'));
     try {
       await this.rt.ping();
       this.status.docker = { ok: true, error: null };

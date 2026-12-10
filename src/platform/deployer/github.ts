@@ -232,6 +232,8 @@ export class GithubClient {
           }
         })(),
       );
+      // Whoever stops reading (deadline, cancel, error) frees the connection too.
+      limited.once('close', () => res.destroy());
       return limited;
     }
     throw new GithubError('http', 'too many redirects');

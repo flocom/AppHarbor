@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { Readable } from 'node:stream';
 import { sql } from 'kysely';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -414,6 +415,60 @@ describe('deployer state machine', () => {
     expect(
       await db.selectFrom('platform_jobs').select('status').where('id', '=', job.id).executeTakeFirst(),
     ).toEqual({ status: 'failed' });
+  });
+
+  it('gives up on a source download that stalls (no job left running forever)', async () => {
+    gh.push('acme/shop-a', 'main', files());
+    const realTarball = gh.tarball.bind(gh);
+    let stalled: Readable | null = null;
+    gh.tarball = async () => {
+      // Headers arrived, then the body stops flowing (no socket timeout ever fires).
+      stalled = new Readable({ read() {} });
+      return stalled;
+    };
+    const dt = await newDeployer({ config: { ...(await config()), sourceTimeoutMs: 300 } });
+    await dt.pollRepos();
+    await drain(dt);
+    gh.tarball = realTarball;
+    const last = (await deployments(a.id)).at(-1)!;
+    expect(last.status).toBe('failed');
+    expect(last.error).toMatch(/source download/);
+    expect(stalled!.destroyed).toBe(true);
+    expect((await app(a.id)).status).toBe('live');
+  });
+
+  it('fails jobs / deployments left running by a lost update without a restart', async () => {
+    const job = await db
+      .insertInto('platform_jobs')
+      .values({
+        kind: 'deploy',
+        payload: JSON.stringify({ app_id: a.id }),
+        requested_by: 'x',
+        status: 'running',
+        started_at: sql<Date>`now() - interval '1 hour'`,
+      })
+      .returning('id')
+      .executeTakeFirstOrThrow();
+    const dep = await db
+      .insertInto('deployments')
+      .values({
+        app_id: a.id,
+        commit_sha: 'f'.repeat(40),
+        trigger: 'manual',
+        requested_by: 'x',
+        status: 'building',
+        started_at: sql<Date>`now() - interval '1 hour'`,
+      })
+      .returning('id')
+      .executeTakeFirstOrThrow();
+    await d.tick();
+    expect(
+      await db.selectFrom('platform_jobs').select('status').where('id', '=', job.id).executeTakeFirst(),
+    ).toEqual({ status: 'failed' });
+    expect(
+      await db.selectFrom('deployments').select('status').where('id', '=', dep.id).executeTakeFirst(),
+    ).toEqual({ status: 'failed' });
+    expect((await app(a.id)).status).toBe('live');
   });
 
   it('cancels and requeues a running build on shutdown', async () => {
