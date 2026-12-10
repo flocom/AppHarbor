@@ -73,7 +73,7 @@ sudo scripts/install-slice.sh             # systemd slice: MemoryHigh 35%, Memor
 ```
 
 ```bash
-docker compose pull --ignore-buildable && docker compose pull budget && docker compose build pg-1 && docker compose up -d --wait   # app image built by CI (ghcr.io/flocom/appharbor:latest)
+docker compose pull --ignore-buildable && docker compose pull budget && docker compose build pg-1 etcd && docker compose up -d --wait   # app image built by CI (ghcr.io/flocom/appharbor:latest)
 ```
 
 Or build the app image from your checkout instead of pulling it (same image name, see `APP_IMAGE`):
@@ -489,7 +489,7 @@ retries with a fresh token.
 
 1. **VM**: Ampere A1 (ARM64), Ubuntu 22.04/24.04, Docker Engine + compose plugin
    (`docker info --format '{{.CgroupDriver}}'` should print `systemd` on cgroup v2). All images are
-   multi-arch (`node:22-bookworm-slim`, `postgres:16-bookworm`, `redis:7-alpine`, `haproxy:3.2-alpine`,
+   multi-arch (`node:22-bookworm-slim`, `postgres:16-bookworm`, `redis:7-bookworm` (glibc: Sentinel stays out of TILT when a stopped node's name stops resolving), `haproxy:3.2-alpine`,
    `quay.io/coreos/etcd`, `caddy:2-alpine`, `cloudflare/cloudflared`). The platform images are pinned
    by digest in `docker-compose.yml`; the Node base of the app image follows its tag and is refreshed
    by the weekly CI rebuild.
@@ -696,7 +696,7 @@ fallback mirror when Docker Hub rate-limits), records the new pin in a managed b
 | Component     | Tracks                         | Rollout                                                                   |
 | ------------- | ------------------------------ | ------------------------------------------------------------------------- |
 | `postgres`    | `postgres:16-bookworm` (minor) | rebuild `apphost-patroni`, replica first, switchover, then the old leader |
-| `redis`       | `redis:7-alpine`               | replica, Sentinel failover, old master, then the Sentinels one by one     |
+| `redis`       | `redis:7-bookworm`             | replica, Sentinel failover, old master, then the Sentinels one by one     |
 | `haproxy`     | `haproxy:3.2-alpine`           | `haproxy-1`, wait healthy, `haproxy-2`                                    |
 | `etcd`        | same minor, newest patch       | recreated in place (Patroni failsafe mode rides it out)                   |
 | `proxy`       | `caddy:2-alpine`               | `proxy`, wait healthy, `proxy-2`                                          |

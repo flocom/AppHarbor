@@ -1,5 +1,5 @@
 #!/bin/sh
-# Entrypoint for the redis container (POSIX sh, runs in redis:7-alpine).
+# Entrypoint for the redis container (POSIX sh, runs in redis:7 (bookworm)).
 # Reads the resource budget written by the `budget` container and starts redis-server
 # through the official docker-entrypoint.sh (which chowns /data and drops to the redis user).
 # The budget file is parsed (KEY=<number> lines only), never sourced.
