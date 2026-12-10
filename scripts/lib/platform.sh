@@ -6,11 +6,11 @@
 # Components (console names) and the services they cover:
 #   etcd        etcd                                 ETCD_IMAGE         new patch releases (tags)
 #   haproxy     haproxy-1 haproxy-2                  HAPROXY_IMAGE      floating tag 3.2-alpine
-#   redis       redis-1 redis-2 sentinel-1..3        REDIS_IMAGE        floating tag 7-alpine
+#   redis       redis-1 redis-2 sentinel-1..3        REDIS_IMAGE        floating tag 7-bookworm
 #   postgres    pg-1 pg-2                            PG_BASE_IMAGE      floating tag 16-bookworm
 #   proxy       proxy proxy-2 (Caddy)                CADDY_IMAGE        floating tag 2-alpine
 #   cloudflared cloudflared-1 cloudflared-2          CLOUDFLARED_IMAGE  newest release (tags)
-# A floating tag never crosses a major version (16-bookworm stays on PostgreSQL 16, 7-alpine on
+# A floating tag never crosses a major version (16-bookworm stays on PostgreSQL 16, 7-bookworm on
 # Redis 7, ...); the tag-based ones only accept releases of the same major (etcd: same minor).
 # A PostgreSQL MAJOR upgrade is never automatic (scripts/pg-major-upgrade.sh).
 #
@@ -194,7 +194,11 @@ svc_config() {
 current_pin() {
   local comp=$1 svc
   svc=${COMP_SERVICES[$comp]%% *}
-  if [[ $comp == postgres ]]; then svc_config "$svc" PG_BASE_IMAGE; else svc_config "$svc" image; fi
+  case $comp in
+    postgres) svc_config "$svc" PG_BASE_IMAGE ;; # built locally on this base
+    etcd) svc_config "$svc" ETCD_IMAGE ;;        # built locally from these binaries
+    *) svc_config "$svc" image ;;
+  esac
 }
 
 env_file_path() { printf '%s' "${APPHOST_ENV_FILE:-$REPO_DIR/.env}"; }
@@ -291,7 +295,11 @@ check_component() {
   case ${COMP_TRACK[$comp]} in
     float)
       new_tag=$tag
-      new_digest=$(remote_digest "$repo:$tag") || {
+      # Redis moved from the musl (-alpine) to the glibc (-bookworm) image of the same tag (see
+      # docker-compose.yml: Sentinel never failed over a master whose container stayed down):
+      # an existing -alpine pin is rolled onto the -bookworm image like any other update.
+      if [[ $comp == redis && $tag == *-alpine ]]; then new_tag=${tag%-alpine}-bookworm; fi
+      new_digest=$(remote_digest "$repo:$new_tag") || {
         CHK_NOTE[$comp]="registry unreachable"
         return 1
       }
@@ -798,22 +806,57 @@ roll_postgres() {
   pgha_on "$replica" wait-sync "$leader" 120 >/dev/null || return 1
 }
 
+# local_build_tag REF PREFIX: print a local-only tag of REF (repo:tag@sha256:...), which must be
+# present locally. BuildKit resolves a `name@digest` FROM against the registry even when the
+# image is already local (and Docker Hub rate-limits): builds use such a tag instead, same bytes.
+# Docker resolves `name@digest` locally only for an image pulled with that digest, so a found
+# image IS the pinned one, on the classic image store (where the image ID is the config digest,
+# never the manifest digest) as on the containerd store.
+local_build_tag() {
+  local ref=$1 prefix=$2 digest tag
+  digest=$(ref_digest "$ref")
+  [[ -n $digest && -n $(image_id "$ref") ]] || return 1
+  tag="$prefix:${digest#sha256:}"
+  tag=${tag:0:${#prefix}+25}
+  docker tag "$ref" "$tag" >/dev/null || return 1
+  printf '%s' "$tag"
+}
+
+# The etcd image is built locally: the official binaries (ETCD_IMAGE) on the PostgreSQL base
+# image, under the etcd-guard supervisor (docker/etcd/).
+build_etcd() {
+  local etcd_ref=$1 base img local_etcd local_base rc=0
+  img=$(svc_config etcd image)
+  base=$(svc_config etcd PG_BASE_IMAGE)
+  set_step "etcd: building $img from $etcd_ref"
+  fetch_image "$base" || {
+    err "etcd: cannot pull the base image $base"
+    return 1
+  }
+  local_etcd=$(local_build_tag "$etcd_ref" apphost-etcd-bin) || {
+    err "etcd: $etcd_ref is not present locally with the pinned digest"
+    return 1
+  }
+  local_base=$(local_build_tag "$base" apphost-etcd-base) || {
+    err "etcd: base image $base is not present locally with the pinned digest"
+    docker rmi "$local_etcd" >/dev/null 2>&1
+    return 1
+  }
+  DOCKER_BUILDKIT=1 timeout 900 docker build -q --build-arg "ETCD_IMAGE=$local_etcd" --build-arg "PG_BASE_IMAGE=$local_base" \
+    --label "org.opencontainers.image.base.name=$etcd_ref" -t "$img" "$REPO_DIR/docker/etcd" >/dev/null || rc=1
+  docker rmi "$local_etcd" "$local_base" >/dev/null 2>&1 || true
+  return $rc
+}
+
 # The PostgreSQL image is built locally on top of the pinned official image.
 build_patroni() {
-  local base=$1 img digest local_base rc=0
+  local base=$1 img local_base rc=0
   img=${2:-$(svc_config pg-1 image)}
   set_step "postgres: building $img on $base"
-  # BuildKit resolves a `name@digest` FROM against the registry even when the image is already
-  # local (and Docker Hub rate-limits). Build from a local-only tag of the image fetched and
-  # digest-checked by fetch_image instead: no registry round trip, same bytes.
-  digest=$(ref_digest "$base")
-  [[ -n $digest && $(image_id "$base") == "$digest" ]] || {
+  local_base=$(local_build_tag "$base" apphost-patroni-base) || {
     err "postgres: base image $base is not present locally with the pinned digest"
     return 1
   }
-  local_base="apphost-patroni-base:${digest#sha256:}"
-  local_base=${local_base:0:42}
-  docker tag "$base" "$local_base" || return 1
   local secret=()
   [[ -n ${UPDATE_BUILD_CA_FILE:-} && -r ${UPDATE_BUILD_CA_FILE:-} ]] && secret=(--secret "id=build_ca,src=$UPDATE_BUILD_CA_FILE")
   DOCKER_BUILDKIT=1 timeout 1800 docker build -q "${secret[@]}" --build-arg "PG_BASE_IMAGE=$local_base" \
@@ -834,12 +877,12 @@ update_component() {
     result_add "$comp" failed "pull failed"
     return 1
   }
-  if [[ $comp == postgres ]]; then
-    img=$(svc_config pg-1 image)
+  if [[ $comp == postgres || $comp == etcd ]]; then
+    if [[ $comp == postgres ]]; then img=$(svc_config pg-1 image); else img=$(svc_config etcd image); fi
     old_img_ref=$(image_repo "$img"):rollback
     [[ -n $(image_id "$img") ]] && docker tag "$img" "$old_img_ref"
-    build_patroni "$new_ref" || {
-      err "postgres: image build failed"
+    if [[ $comp == postgres ]]; then build_patroni "$new_ref"; else build_etcd "$new_ref"; fi || {
+      err "$comp: image build failed"
       [[ -n $(image_id "$old_img_ref") ]] && docker tag "$old_img_ref" "$img"
       result_add "$comp" failed "build failed"
       return 1
@@ -863,7 +906,7 @@ update_component() {
   set_state rolling_back
   err "$comp: rollout failed, rolling back to $old_ref"
   write_pin "$var" "$old_ref" || true
-  [[ $comp == postgres && -n $old_img_ref && -n $(image_id "$old_img_ref") ]] && docker tag "$old_img_ref" "$img"
+  [[ -n $old_img_ref && -n $(image_id "$old_img_ref") ]] && docker tag "$old_img_ref" "$img"
   local back=0
   case $comp in
     etcd) roll_etcd || back=1 ;;
@@ -894,6 +937,11 @@ SELECT 'GRANT appharbor_apps TO platform_admin WITH ADMIN OPTION'
  WHERE EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'platform_admin')
    AND NOT EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid JOIN pg_roles u ON u.oid = m.member
                     WHERE g.rolname = 'appharbor_apps' AND u.rolname = 'platform_admin' AND m.admin_option) \gexec
+SELECT format('GRANT pg_use_reserved_connections TO %I', r.rolname)
+  FROM pg_roles r
+ WHERE r.rolname IN ('apphost', 'platform_admin')
+   AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pg_use_reserved_connections')
+   AND NOT pg_has_role(r.rolname, 'pg_use_reserved_connections', 'MEMBER') \gexec
 SQL
 }
 
@@ -938,4 +986,82 @@ platform_run() {
     config_reset
     check_component "$comp" >/dev/null 2>&1 && publish_component "$comp"
   done
+}
+
+# ---------------------------------------------------------------------------------------------
+# Storage alerts, checked at every timer run (paused or not) and shown on the console's backup
+# card (platform_status 'backup': `health` + `error`; `last_error` stays pg-backup's own).
+#   * WAL archiving failing (pgBackRest repository full/broken): point-in-time recovery stops,
+#     and pg_wal grows until archive-push-queue-max (2 GiB), after which WAL is dropped from the
+#     archive (PostgreSQL itself keeps running: bounded by design);
+#   * pg_wal itself large (a lagging replica slot, bounded by max_slot_wal_keep_size);
+#   * the Docker data filesystem almost full (PostgreSQL / Redis / etcd stop on ENOSPC).
+# ---------------------------------------------------------------------------------------------
+storage_alerts() {
+  local row='' failed='' last_failed='' last_ok='' failing=f wal_mb='' msgs=() json docker_root free_pct='' m
+  local q='' q_at='' q_reason='' q_epoch dcs_repair=null
+  local n info used='' maxm='' redis_pct='' redis_json=null
+  row=$(PSQL_TIMEOUT=15 psql_leader 2>/dev/null <<'SQL'
+SET log_statement = 'none';
+SELECT failed_count,
+       coalesce(to_char(last_failed_time AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), ''),
+       coalesce(to_char(last_archived_time AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), ''),
+       coalesce(last_failed_time > coalesce(last_archived_time, '-infinity'::timestamptz), false),
+       (SELECT coalesce(sum(size), 0) / 1048576 FROM pg_ls_waldir())::bigint
+  FROM pg_stat_archiver;
+SQL
+  ) || row=
+  if [[ $row =~ ^([0-9]+)\|([0-9TZ:-]*)\|([0-9TZ:-]*)\|([tf])\|([0-9]+)$ ]]; then
+    failed=${BASH_REMATCH[1]} last_failed=${BASH_REMATCH[2]} last_ok=${BASH_REMATCH[3]}
+    failing=${BASH_REMATCH[4]} wal_mb=${BASH_REMATCH[5]}
+    [[ $failing == t ]] && msgs+=("WAL archiving is FAILING (last failure $last_failed, last success ${last_ok:-never}): no point-in-time recovery past that point; check the pgbackrest volume and the disk space")
+    ((wal_mb > ${ALERT_PG_WAL_MB:-6144})) && msgs+=("pg_wal holds ${wal_mb} MB on the primary (lagging replica or archiving backlog)")
+  fi
+  docker_root=$(timeout 10 docker info -f '{{.DockerRootDir}}' 2>/dev/null) || docker_root=
+  if [[ -n $docker_root && -d $docker_root ]]; then
+    free_pct=$(df -P "$docker_root" 2>/dev/null | awk 'NR == 2 { sub(/%/, "", $5); print 100 - $5 }')
+    if [[ $free_pct =~ ^[0-9]+$ ]]; then
+      ((free_pct < ${ALERT_DISK_FREE_PCT:-10})) && msgs+=("only ${free_pct}% free on the Docker data filesystem ($docker_root)")
+    else
+      free_pct=
+    fi
+  fi
+  # etcd-guard (docker/etcd/) sets corrupted etcd data aside and starts an empty member on its
+  # own. No action is needed, but a repair in the last 7 days is reported (disk health hint).
+  q=$([[ -n $(container_of etcd) ]] && dc exec -T etcd tail -n 1 /var/lib/etcd/guard/quarantine.log </dev/null 2>/dev/null | tr -d '\r')
+  if [[ $q =~ ^([0-9]{8})T([0-9]{2})([0-9]{2})([0-9]{2})Z\ (.+)$ ]]; then
+    q_at="${BASH_REMATCH[1]:0:4}-${BASH_REMATCH[1]:4:2}-${BASH_REMATCH[1]:6:2}T${BASH_REMATCH[2]}:${BASH_REMATCH[3]}:${BASH_REMATCH[4]}Z"
+    q_reason=${BASH_REMATCH[5]:0:300}
+    q_epoch=$(date -u -d "$q_at" +%s 2>/dev/null) || q_epoch=0
+    if (($(date +%s) - q_epoch < 7 * 86400)); then
+      warn "etcd data was corrupted and automatically reset at $q_at ($q_reason); check the disk (dmesg, SMART)"
+      dcs_repair="{\"at\":$(json_str "$q_at"),\"reason\":$(json_str "$q_reason")}"
+    fi
+  fi
+  # Redis runs with maxmemory-policy noeviction (rate-limit counters and sessions must never be
+  # evicted) and there is no per-app quota: at maxmemory EVERY write fails, for the platform as
+  # well as for the apps. Alert early (ALERT_REDIS_MEM_PCT, default 80) on the master.
+  for n in redis-1 redis-2; do
+    [[ -n $(container_of "$n") ]] || continue
+    info=$(redis_cli_node "$n" INFO memory 2>/dev/null; redis_cli_node "$n" INFO replication 2>/dev/null)
+    grep -q '^role:master' <<<"$info" || continue
+    used=$(sed -n 's/^used_memory:\([0-9]*\).*/\1/p' <<<"$info")
+    maxm=$(sed -n 's/^maxmemory:\([0-9]*\).*/\1/p' <<<"$info")
+    if [[ $used =~ ^[0-9]+$ && $maxm =~ ^[0-9]+$ ]] && ((maxm > 0)); then
+      redis_pct=$((used * 100 / maxm))
+      redis_json="{\"node\":$(json_str "$n"),\"used_mb\":$((used / 1048576)),\"max_mb\":$((maxm / 1048576)),\"used_pct\":$redis_pct}"
+      ((redis_pct >= ${ALERT_REDIS_MEM_PCT:-80})) &&
+        msgs+=("Redis uses ${redis_pct}% of its maxmemory on $n ($((used / 1048576)) of $((maxm / 1048576)) MB): at 100% every write fails (noeviction), platform included; find the app filling it (redis-cli --bigkeys) or raise the memory budget")
+    fi
+    break
+  done
+  for m in "${msgs[@]}"; do err "storage alert: $m"; done
+  json="{\"storage_checked_at\":$(json_str "$(ts)"),\"wal_archive\":{\"failing\":$(json_bool "$([[ $failing == t ]] && echo 1)"),\"failed_count\":${failed:-null},\"last_failed_at\":$(json_str "$last_failed"),\"last_archived_at\":$(json_str "$last_ok"),\"pg_wal_mb\":${wal_mb:-null}},\"disk_free_pct\":${free_pct:-null},\"dcs_repair\":$dcs_repair,\"redis_memory\":$redis_json"
+  if ((${#msgs[@]})); then
+    json+=",\"health\":\"failing\",\"error\":$(json_str "$(printf '%s; ' "${msgs[@]}")")}"
+  else
+    json+=",\"health\":null,\"error\":null}"
+  fi
+  status_put backup "$json" || true
+  return 0
 }

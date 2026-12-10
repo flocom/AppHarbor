@@ -98,6 +98,8 @@ x-patroni: &patroni
     BACKUP_RETENTION_FULL: ${BACKUP_RETENTION_FULL:-2}
     BACKUP_STANZA: apphost-pg${PG_MAJOR:-16}
     PG_SYNC_MODE: ${PG_SYNC_MODE:-on}
+    # Most WAL (MB) a lagging/stuck replica's slot may pin on the primary's disk.
+    PG_MAX_SLOT_WAL_KEEP_SIZE_MB: ${PG_MAX_SLOT_WAL_KEEP_SIZE_MB:-4096}
     # 1 = only local / replication connections (scripts/pg-major-upgrade.sh while it restores).
     PG_MAINTENANCE: ${PG_MAINTENANCE:-0}
     # For `docker compose exec pg-N patronictl|pgha|pgbackrest ...` (files rendered at start).
@@ -141,9 +143,14 @@ x-patroni: &patroni
 
 # ---------------------------------------------------------------------------------------------
 # Redis nodes (master + replica, AOF) and Sentinels. Generated configs live on tmpfs.
+# Debian (glibc) image on purpose, not -alpine: while a node's container is stopped Docker's DNS
+# answers SERVFAIL for its name, which musl retries for the whole resolver timeout (4 s here).
+# Sentinel resolves that name in its timer, so every lookup stalls it past 2 s and it re-enters
+# TILT mode forever: a master that stays down (crash loop, stopped, OOM back-off) was NEVER failed
+# over. glibc fails the lookup at once and Sentinel promotes the replica within seconds.
 # ---------------------------------------------------------------------------------------------
 x-redis-node: &redis-node
-  image: ${REDIS_IMAGE:-redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe}
+  image: ${REDIS_IMAGE:-redis:7-bookworm@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738}
   user: '999:1000'
   entrypoint: ['sh', '/docker/redis/node-entrypoint.sh']
   environment: &redis-node-env
@@ -179,7 +186,7 @@ x-redis-node: &redis-node
         memory: 32M
 
 x-sentinel: &sentinel
-  image: ${REDIS_IMAGE:-redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe}
+  image: ${REDIS_IMAGE:-redis:7-bookworm@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738}
   user: '999:1000'
   entrypoint: ['sh', '/docker/redis/sentinel-entrypoint.sh']
   environment: &sentinel-env
@@ -200,7 +207,7 @@ x-sentinel: &sentinel
     interval: 5s
     timeout: 4s
     retries: 3
-    start_period: 30s
+    start_period: 120s # a cold start waits for the nodes' election (sentinel-entrypoint.sh)
     start_interval: 1s
   restart: unless-stopped
   <<: *hardening
@@ -217,6 +224,8 @@ x-haproxy: &haproxy
   image: ${HAPROXY_IMAGE:-haproxy:3.2-alpine@sha256:7c37838c41c055e5105217cd118c26274a698c00d4a68c0b26271277f25c6b61}
   environment:
     REDIS_MONITOR_PASSWORD: ${REDIS_MONITOR_PASSWORD}
+    # Deployed apps' networks: refused on every front except pg:5432 and redis:6379.
+    APPS_NETWORK_POOL: ${APPS_NETWORK_POOL:-10.213.0.0/16}
   labels:
     # The deployer connects these containers to the network of each app that asked for a
     # database / Redis (appnet-<slug>) under the alias pg and/or redis: apps reach pg:5432
@@ -383,7 +392,17 @@ services:
   # capabilities, a read-only root filesystem, and only the database nodes can reach it (dcs).
   # ---------------------------------------------------------------------------
   etcd:
-    image: ${ETCD_IMAGE:-quay.io/coreos/etcd:v3.6.8@sha256:b88bf32c663e2599bd3742ded6cd9106431288528c0d2c9425fb03f348f59419}
+    # Official etcd binaries (ETCD_IMAGE, pinned and watched by the updater) under a supervisor
+    # that sets corrupted data aside and starts an empty member on its own: Patroni re-creates
+    # its keys from the running cluster (docker/etcd/). Built locally like the PostgreSQL image.
+    image: ${ETCD_LOCAL_IMAGE:-apphost-etcd:local}
+    pull_policy: missing
+    build:
+      context: docker/etcd
+      args:
+        ETCD_IMAGE: ${ETCD_IMAGE:-quay.io/coreos/etcd:v3.6.8@sha256:b88bf32c663e2599bd3742ded6cd9106431288528c0d2c9425fb03f348f59419}
+        PG_BASE_IMAGE: ${PG_BASE_IMAGE:-postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37}
+    init: true
     command:
       - etcd
       - --name=etcd
@@ -397,6 +416,9 @@ services:
       - --auto-compaction-mode=periodic
       - --auto-compaction-retention=1h
       - --quota-backend-bytes=268435456
+      # Single member: this mostly documents intent (the hash check compares with peers); the
+      # repair of a corrupted member is done by etcd-guard.
+      - --feature-gates=InitialCorruptCheck=true
       - --log-level=warn
     volumes:
       - etcd-data:/var/lib/etcd
@@ -519,6 +541,21 @@ services:
       REDIS_NODES: redis:6381,redis:6382
       # How long a DB call keeps retrying across a failover before failing (ms).
       PG_RETRY_WINDOW_MS: ${PG_RETRY_WINDOW_MS:-30000}
+      # env_file passes ALL of .env: mask the data-layer / infrastructure secrets this service
+      # never uses (they take precedence over env_file). Leaked from here, the replication
+      # password alone would let anyone on the platform network stream a full copy of every
+      # database through pg:5432, and the tunnel token would let them impersonate the origin.
+      PG_SUPERUSER_PASSWORD: masked
+      PG_REPLICATION_PASSWORD: masked
+      PG_REWIND_PASSWORD: masked
+      PATRONI_API_PASSWORD: masked
+      PG_PLATFORM_ADMIN_PASSWORD: masked
+      REDIS_MONITOR_PASSWORD: masked
+      SENTINEL_PASSWORD: masked
+      BACKUP_CIPHER_PASS: masked
+      BACKUP_S3_ACCESS_KEY_ID: masked
+      BACKUP_S3_SECRET_ACCESS_KEY: masked
+      CLOUDFLARE_TUNNEL_TOKEN: masked
     volumes:
       - ./apps:/app/apps:ro
       - budget:/run/budget:ro
@@ -590,6 +627,21 @@ services:
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
       REDIS_NODES: redis:6381,redis:6382
       PG_RETRY_WINDOW_MS: ${PG_RETRY_WINDOW_MS:-30000}
+      # env_file passes ALL of .env: mask the data-layer / infrastructure secrets this service
+      # never uses (they take precedence over env_file). Leaked from here, the replication
+      # password alone would let anyone on the platform network stream a full copy of every
+      # database through pg:5432, and the tunnel token would let them impersonate the origin.
+      PG_SUPERUSER_PASSWORD: masked
+      PG_REPLICATION_PASSWORD: masked
+      PG_REWIND_PASSWORD: masked
+      PATRONI_API_PASSWORD: masked
+      PG_PLATFORM_ADMIN_PASSWORD: masked
+      REDIS_MONITOR_PASSWORD: masked
+      SENTINEL_PASSWORD: masked
+      BACKUP_CIPHER_PASS: masked
+      BACKUP_S3_ACCESS_KEY_ID: masked
+      BACKUP_S3_SECRET_ACCESS_KEY: masked
+      CLOUDFLARE_TUNNEL_TOKEN: masked
     volumes:
       - ./apps:/app/apps:ro
       - budget:/run/budget:ro

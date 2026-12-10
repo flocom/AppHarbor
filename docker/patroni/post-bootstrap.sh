@@ -38,6 +38,9 @@ SELECT format('ALTER ROLE platform_admin LOGIN CREATEDB CREATEROLE NOSUPERUSER N
 SELECT 'CREATE ROLE appharbor_apps NOLOGIN'
  WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'appharbor_apps') \gexec
 GRANT appharbor_apps TO platform_admin WITH ADMIN OPTION;
+-- PostgreSQL 16+: the platform's roles may use the reserved_connections slots (entrypoint.sh), so
+-- deployed apps exhausting the ordinary slots never lock the platform out.
+GRANT pg_use_reserved_connections TO apphost, platform_admin;
 SELECT 'CREATE DATABASE apphost OWNER apphost ENCODING ''UTF8'' TEMPLATE template0'
  WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'apphost') \gexec
 -- Nobody but the owner (and the superuser) may connect to a database by default: per-app
