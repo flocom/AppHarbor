@@ -939,3 +939,50 @@ platform_run() {
     check_component "$comp" >/dev/null 2>&1 && publish_component "$comp"
   done
 }
+
+# ---------------------------------------------------------------------------------------------
+# Storage alerts, checked at every timer run (paused or not) and shown on the console's backup
+# card (platform_status 'backup': `health` + `error`; `last_error` stays pg-backup's own).
+#   * WAL archiving failing (pgBackRest repository full/broken): point-in-time recovery stops,
+#     and pg_wal grows until archive-push-queue-max (2 GiB), after which WAL is dropped from the
+#     archive (PostgreSQL itself keeps running: bounded by design);
+#   * pg_wal itself large (a lagging replica slot, bounded by max_slot_wal_keep_size);
+#   * the Docker data filesystem almost full (PostgreSQL / Redis / etcd stop on ENOSPC).
+# ---------------------------------------------------------------------------------------------
+storage_alerts() {
+  local row='' failed='' last_failed='' last_ok='' failing=f wal_mb='' msgs=() json docker_root free_pct='' m
+  row=$(PSQL_TIMEOUT=15 psql_leader 2>/dev/null <<'SQL'
+SET log_statement = 'none';
+SELECT failed_count,
+       coalesce(to_char(last_failed_time AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), ''),
+       coalesce(to_char(last_archived_time AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), ''),
+       coalesce(last_failed_time > coalesce(last_archived_time, '-infinity'::timestamptz), false),
+       (SELECT coalesce(sum(size), 0) / 1048576 FROM pg_ls_waldir())::bigint
+  FROM pg_stat_archiver;
+SQL
+  ) || row=
+  if [[ $row =~ ^([0-9]+)\|([0-9TZ:-]*)\|([0-9TZ:-]*)\|([tf])\|([0-9]+)$ ]]; then
+    failed=${BASH_REMATCH[1]} last_failed=${BASH_REMATCH[2]} last_ok=${BASH_REMATCH[3]}
+    failing=${BASH_REMATCH[4]} wal_mb=${BASH_REMATCH[5]}
+    [[ $failing == t ]] && msgs+=("WAL archiving is FAILING (last failure $last_failed, last success ${last_ok:-never}): no point-in-time recovery past that point; check the pgbackrest volume and the disk space")
+    ((wal_mb > ${ALERT_PG_WAL_MB:-6144})) && msgs+=("pg_wal holds ${wal_mb} MB on the primary (lagging replica or archiving backlog)")
+  fi
+  docker_root=$(timeout 10 docker info -f '{{.DockerRootDir}}' 2>/dev/null) || docker_root=
+  if [[ -n $docker_root && -d $docker_root ]]; then
+    free_pct=$(df -P "$docker_root" 2>/dev/null | awk 'NR == 2 { sub(/%/, "", $5); print 100 - $5 }')
+    if [[ $free_pct =~ ^[0-9]+$ ]]; then
+      ((free_pct < ${ALERT_DISK_FREE_PCT:-10})) && msgs+=("only ${free_pct}% free on the Docker data filesystem ($docker_root)")
+    else
+      free_pct=
+    fi
+  fi
+  for m in "${msgs[@]}"; do err "storage alert: $m"; done
+  json="{\"storage_checked_at\":$(json_str "$(ts)"),\"wal_archive\":{\"failing\":$(json_bool "$([[ $failing == t ]] && echo 1)"),\"failed_count\":${failed:-null},\"last_failed_at\":$(json_str "$last_failed"),\"last_archived_at\":$(json_str "$last_ok"),\"pg_wal_mb\":${wal_mb:-null}},\"disk_free_pct\":${free_pct:-null}"
+  if ((${#msgs[@]})); then
+    json+=",\"health\":\"failing\",\"error\":$(json_str "$(printf '%s; ' "${msgs[@]}")")}"
+  else
+    json+=",\"health\":null,\"error\":null}"
+  fi
+  status_put backup "$json" || true
+  return 0
+}

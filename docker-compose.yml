@@ -98,6 +98,8 @@ x-patroni: &patroni
     BACKUP_RETENTION_FULL: ${BACKUP_RETENTION_FULL:-2}
     BACKUP_STANZA: apphost-pg${PG_MAJOR:-16}
     PG_SYNC_MODE: ${PG_SYNC_MODE:-on}
+    # Most WAL (MB) a lagging/stuck replica's slot may pin on the primary's disk.
+    PG_MAX_SLOT_WAL_KEEP_SIZE_MB: ${PG_MAX_SLOT_WAL_KEEP_SIZE_MB:-4096}
     # 1 = only local / replication connections (scripts/pg-major-upgrade.sh while it restores).
     PG_MAINTENANCE: ${PG_MAINTENANCE:-0}
     # For `docker compose exec pg-N patronictl|pgha|pgbackrest ...` (files rendered at start).
@@ -217,6 +219,8 @@ x-haproxy: &haproxy
   image: ${HAPROXY_IMAGE:-haproxy:3.2-alpine@sha256:7c37838c41c055e5105217cd118c26274a698c00d4a68c0b26271277f25c6b61}
   environment:
     REDIS_MONITOR_PASSWORD: ${REDIS_MONITOR_PASSWORD}
+    # Deployed apps' networks: refused on every front except pg:5432 and redis:6379.
+    APPS_NETWORK_POOL: ${APPS_NETWORK_POOL:-10.213.0.0/16}
   labels:
     # The deployer connects these containers to the network of each app that asked for a
     # database / Redis (appnet-<slug>) under the alias pg and/or redis: apps reach pg:5432
@@ -519,6 +523,21 @@ services:
       REDIS_NODES: redis:6381,redis:6382
       # How long a DB call keeps retrying across a failover before failing (ms).
       PG_RETRY_WINDOW_MS: ${PG_RETRY_WINDOW_MS:-30000}
+      # env_file passes ALL of .env: mask the data-layer / infrastructure secrets this service
+      # never uses (they take precedence over env_file). Leaked from here, the replication
+      # password alone would let anyone on the platform network stream a full copy of every
+      # database through pg:5432, and the tunnel token would let them impersonate the origin.
+      PG_SUPERUSER_PASSWORD: masked
+      PG_REPLICATION_PASSWORD: masked
+      PG_REWIND_PASSWORD: masked
+      PATRONI_API_PASSWORD: masked
+      PG_PLATFORM_ADMIN_PASSWORD: masked
+      REDIS_MONITOR_PASSWORD: masked
+      SENTINEL_PASSWORD: masked
+      BACKUP_CIPHER_PASS: masked
+      BACKUP_S3_ACCESS_KEY_ID: masked
+      BACKUP_S3_SECRET_ACCESS_KEY: masked
+      CLOUDFLARE_TUNNEL_TOKEN: masked
     volumes:
       - ./apps:/app/apps:ro
       - budget:/run/budget:ro
@@ -590,6 +609,21 @@ services:
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
       REDIS_NODES: redis:6381,redis:6382
       PG_RETRY_WINDOW_MS: ${PG_RETRY_WINDOW_MS:-30000}
+      # env_file passes ALL of .env: mask the data-layer / infrastructure secrets this service
+      # never uses (they take precedence over env_file). Leaked from here, the replication
+      # password alone would let anyone on the platform network stream a full copy of every
+      # database through pg:5432, and the tunnel token would let them impersonate the origin.
+      PG_SUPERUSER_PASSWORD: masked
+      PG_REPLICATION_PASSWORD: masked
+      PG_REWIND_PASSWORD: masked
+      PATRONI_API_PASSWORD: masked
+      PG_PLATFORM_ADMIN_PASSWORD: masked
+      REDIS_MONITOR_PASSWORD: masked
+      SENTINEL_PASSWORD: masked
+      BACKUP_CIPHER_PASS: masked
+      BACKUP_S3_ACCESS_KEY_ID: masked
+      BACKUP_S3_SECRET_ACCESS_KEY: masked
+      CLOUDFLARE_TUNNEL_TOKEN: masked
     volumes:
       - ./apps:/app/apps:ro
       - budget:/run/budget:ro

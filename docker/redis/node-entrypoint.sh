@@ -121,9 +121,13 @@ for n in $NODES; do
   done </tmp/peer.acl
   rm -f /tmp/peer.acl
 done
-cat "$tmp_acl" >"$ACL"
+# Atomic replacement on the volume (write + rename on the same filesystem): a container killed
+# mid-write must never leave a truncated ACL file, which redis-server refuses to load (the node
+# would then crash-loop at every start).
+cat "$tmp_acl" >"$ACL.new"
+chmod 0600 "$ACL.new"
+mv -f "$ACL.new" "$ACL"
 rm -f "$tmp_acl"
-chmod 0600 "$ACL"
 
 esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
 

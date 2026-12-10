@@ -179,7 +179,7 @@ cmd_offsite() {
   cid=$(container_of "$PG_LEADER")
   vol=$(mount_name "$cid" "$REPO_MNT")
   [[ -n $vol ]] || die "cannot find the pgbackrest volume"
-  envf=$(secret_env_file \
+  secret_env_file envf \
     "RCLONE_CONFIG_OFFSITE_TYPE=s3" \
     "RCLONE_CONFIG_OFFSITE_PROVIDER=${provider:-AWS}" \
     "RCLONE_CONFIG_OFFSITE_ACCESS_KEY_ID=$key" \
@@ -187,7 +187,7 @@ cmd_offsite() {
     "RCLONE_CONFIG_OFFSITE_ENDPOINT=$endpoint" \
     "RCLONE_CONFIG_OFFSITE_REGION=$region" \
     "RCLONE_CONFIG_OFFSITE_NO_CHECK_BUCKET=true" \
-    "RCLONE_CONFIG=/tmp/rclone.conf")
+    "RCLONE_CONFIG=/tmp/rclone.conf"
   log "off-site copy of $vol to s3://$bucket/$prefix"
   # Read-only repository, no capabilities, read-only root, default bridge for egress only.
   if out=$(docker run --rm --network bridge --read-only --tmpfs /tmp:size=64m \
@@ -296,8 +296,8 @@ cmd_restore_test() {
   ensure_stanza >/dev/null 2>&1 || warn "pgbackrest check failed: WAL archiving may be lagging"
   vol="apphost-restore-test-$(date -u +%Y%m%d%H%M%S)"
   docker volume create --label apphost.restore-test=1 "$vol" >/dev/null
-  RESTORE_ENV=$(secret_env_file "STANZA=$STANZA" "PG_MAJOR=$PG_MAJOR" "BACKUP_CIPHER_PASS=$(env_value BACKUP_CIPHER_PASS)" "VERIFY=1" \
-    "RESTORE_TIME=$time" "VERIFY_SQL=${RESTORE_TEST_SQL:-}")
+  secret_env_file RESTORE_ENV "STANZA=$STANZA" "PG_MAJOR=$PG_MAJOR" "BACKUP_CIPHER_PASS=$(env_value BACKUP_CIPHER_PASS)" "VERIFY=1" \
+    "RESTORE_TIME=$time" "VERIFY_SQL=${RESTORE_TEST_SQL:-}"
   log "restore test: latest backup ($label) + archived WAL into the throwaway volume $vol"
   # The data volume of a fresh named volume is root-owned: let postgres own it first.
   docker run --rm --network none --cap-drop ALL --cap-add CHOWN --security-opt no-new-privileges \
@@ -356,8 +356,8 @@ cmd_restore() {
   log "removing the cluster state of $SCOPE from etcd"
   docker exec "$etcd_cid" etcdctl del --prefix "/service/$SCOPE/" >/dev/null
 
-  RESTORE_ENV=$(secret_env_file "STANZA=$STANZA" "PG_MAJOR=$PG_MAJOR" "BACKUP_CIPHER_PASS=$(env_value BACKUP_CIPHER_PASS)" \
-    "RESTORE_SET=$set" "RESTORE_TIME=$time")
+  secret_env_file RESTORE_ENV "STANZA=$STANZA" "PG_MAJOR=$PG_MAJOR" "BACKUP_CIPHER_PASS=$(env_value BACKUP_CIPHER_PASS)" \
+    "RESTORE_SET=$set" "RESTORE_TIME=$time"
   log "restoring into pg-1's volume ($vol1); the current data directory is kept as pg$PG_MAJOR.before-restore-*"
   if ! run_restore_container "$vol1" >&2; then
     err "restore failed. The previous data directory is intact in $vol1 (pg$PG_MAJOR.before-restore-*):"

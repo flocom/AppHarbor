@@ -48,14 +48,19 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# secret_env_file KEY=VALUE...: a 0600 env file for `docker run --env-file`
+# secret_env_file VAR KEY=VALUE...: write a 0600 env file for `docker run --env-file` and store
+# its path in VAR. Must NOT be called as $(secret_env_file ...): in a command substitution the
+# registration in TMP_FILES happens in a subshell, the EXIT trap never sees it and the file (with
+# the backup passphrase / S3 keys in it) stays on disk.
 secret_env_file() {
-  local f
-  f=$(mktemp "$STATE_DIR/.env.XXXXXX")
-  chmod 0600 "$f"
-  TMP_FILES+=("$f")
-  printf '%s\n' "$@" >"$f"
-  printf '%s' "$f"
+  local __var=$1 __f
+  shift
+  [[ $__var =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+  __f=$(umask 077 && mktemp "$STATE_DIR/.env.XXXXXX")
+  chmod 0600 "$__f"
+  TMP_FILES+=("$__f")
+  printf '%s\n' "$@" >"$__f"
+  printf -v "$__var" '%s' "$__f"
 }
 
 lock() {
@@ -63,6 +68,8 @@ lock() {
   exec 9>"$STATE_DIR/lock"
   log "waiting for the updater lock"
   flock -w "${LOCK_TIMEOUT_S:-7200}" 9 || die "the updater lock is busy (an update is running): try again later"
+  # Secret env files left by a run killed with SIGKILL (the EXIT trap could not remove them).
+  rm -f "$STATE_DIR"/.env.??????
 }
 
 leader_exec() { dc exec -T -u postgres "$PG_LEADER" "$@"; }
