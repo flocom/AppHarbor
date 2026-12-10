@@ -30,3 +30,15 @@ export function resetLifecycleForTests(): void {
 }
 
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/**
+ * Delay before the cluster primary re-forks a dead HTTP worker: 1 s for an isolated crash,
+ * doubling for each other death in the last minute (capped at 30 s), so a worker that dies at
+ * startup (bad config, missing secret, OOM) does not turn into a hot fork loop.
+ * `recentDeaths` is pruned in place to the last minute and must include the current death.
+ */
+export function workerRestartDelay(recentDeaths: number[], now = Date.now()): number {
+  while (recentDeaths.length && now - recentDeaths[0]! > 60_000) recentDeaths.shift();
+  const n = Math.max(1, recentDeaths.length);
+  return Math.min(30_000, 1_000 * 2 ** (n - 1));
+}

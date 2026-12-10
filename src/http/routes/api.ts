@@ -2,12 +2,13 @@ import { Hono } from 'hono';
 import type { Ctx } from '../../context.js';
 import type { HonoEnv } from '../types.js';
 import { requireSessionToken } from '../middleware/session.js';
-import { hitRateLimit } from '../../lib/rate-limit.js';
+import { hitRateLimitFailOpen as hitRateLimit } from '../../lib/rate-limit.js';
 import { getShop } from '../../services/shops.js';
 import { currentUsage } from '../../services/usage.js';
 import { effectivePlanKey, evaluateQuota } from '../../lib/quota.js';
 import { pricingPlansUrl } from '../../lib/shop.js';
 import { monthKey } from '../../lib/period.js';
+import { REQUEST_REDIS_TIMEOUT_MS } from '../../lib/redis.js';
 
 /** Private API for the embedded admin front (session token required). */
 export function apiRoutes(ctx: Ctx) {
@@ -36,7 +37,7 @@ export function apiRoutes(ctx: Ctx) {
 
     const planKey = effectivePlanKey(app.config, row.plan_key);
     const plan = app.config.plans[planKey]!;
-    const usage = await currentUsage(ctx, app, shop);
+    const usage = await currentUsage(ctx, app, shop, { redisTimeoutMs: REQUEST_REDIS_TIMEOUT_MS });
     const ev = evaluateQuota(app.config, planKey, usage, ctx.now());
     const sub = await ctx.db
       .selectFrom('subscriptions')

@@ -10,6 +10,7 @@ export class NotInstalledError extends Error {}
 export class ReauthRequiredError extends Error {}
 
 const REFRESH_MARGIN_MS = 5 * 60_000;
+const REFRESH_LOCK_TTL_MS = 150_000;
 
 const aad = (slug: string, shop: string, kind: 'access' | 'refresh') => `${slug}:${shop}:${kind}`;
 
@@ -117,9 +118,12 @@ export async function getAccessToken(ctx: Ctx, app: LoadedApp, shop: string): Pr
   if (fresh(row)) return decrypt(ctx.ring, row.access_token_enc!, aad(slug, shop, 'access'));
 
   const lockKey = `lock:refresh:${slug}:${shop}`;
-  // Wait up to ~25s: longer than one refresh call (15s timeout) + DB write.
+  // Waiters poll for ~25s. The lock TTL must exceed the worst case of the holder: refresh call
+  // (15s timeout) + DB write (3 attempts, each retried by the pool for up to PG_RETRY_WINDOW_MS
+  // during a failover). If it expired mid-flight a second process would replay the same refresh
+  // token, which Shopify has already rotated -> invalid_grant -> merchant must reopen the app.
   for (let i = 0; i < 100; i++) {
-    const release = await acquireLock(ctx.redis, lockKey, 30_000);
+    const release = await acquireLock(ctx.redis, lockKey, REFRESH_LOCK_TTL_MS);
     if (!release) {
       await new Promise((r) => setTimeout(r, 250));
       row = await getShop(ctx, slug, shop);

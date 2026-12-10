@@ -66,7 +66,7 @@ export async function setupIntegration() {
     webhook(
       topic: string,
       payload: unknown,
-      opts: { shop?: string; eventId?: string; secret?: string; triggeredAt?: string } = {},
+      opts: { shop?: string; eventId?: string; secret?: string; triggeredAt?: string | null } = {},
     ) {
       const body = JSON.stringify(payload);
       return http.request('/demo-timer/webhooks', {
@@ -79,7 +79,10 @@ export async function setupIntegration() {
           'x-shopify-event-id': opts.eventId ?? randomBytes(8).toString('hex'),
           'x-shopify-webhook-id': randomBytes(8).toString('hex'),
           'x-shopify-api-version': '2026-10',
-          ...(opts.triggeredAt ? { 'x-shopify-triggered-at': opts.triggeredAt } : {}),
+          // Shopify sends X-Shopify-Triggered-At on every delivery; null omits it (tests).
+          ...(opts.triggeredAt === null
+            ? {}
+            : { 'x-shopify-triggered-at': opts.triggeredAt ?? clock.toISOString() }),
           'x-shopify-hmac-sha256': signWebhook(body, opts.secret ?? SECRET),
         },
       });

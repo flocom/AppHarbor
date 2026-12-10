@@ -4,8 +4,12 @@ import type { Ctx } from '../../context.js';
 import type { HonoEnv } from '../types.js';
 import { verifyProxySignature } from '../../lib/hmac.js';
 import { isValidShopDomain } from '../../lib/shop.js';
-import { hitRateLimit } from '../../lib/rate-limit.js';
+import { hitRateLimitFailOpen as hitRateLimit } from '../../lib/rate-limit.js';
 import { blockedKey, recordUsage } from '../../services/usage.js';
+import { REQUEST_REDIS_TIMEOUT_MS, withTimeout } from '../../lib/redis.js';
+
+/** Budget for recording a usage batch (covers a short Sentinel failover). */
+const USAGE_REDIS_TIMEOUT_MS = 3_000;
 
 /** Signed requests older than this are refused (replay protection). */
 const MAX_SKEW_S = 15 * 60;
@@ -95,15 +99,39 @@ export function proxyRoutes(ctx: Ctx) {
       const max = app.config.metrics[e.metric]!.max_increment;
       if (e.count > max) return c.json({ error: 'count_too_large', metric: e.metric, max }, 400);
     }
-    const totals = await recordUsage(ctx, app, shop, parsed.data.events);
-    const blocked = (await ctx.redis.exists(blockedKey(app.config.slug, shop))) === 1;
+    let totals: Record<string, number>;
+    let blocked: boolean;
+    try {
+      totals = await withTimeout(recordUsage(ctx, app, shop, parsed.data.events), USAGE_REDIS_TIMEOUT_MS);
+      blocked =
+        (await withTimeout(ctx.redis.exists(blockedKey(app.config.slug, shop)), REQUEST_REDIS_TIMEOUT_MS)) ===
+        1;
+    } catch (e) {
+      // Redis down: answer fast (storefront beacons must never pile up); the batch is not counted.
+      c.get('log').warn({ err: (e as Error).message }, 'usage not recorded: redis unavailable');
+      c.header('Retry-After', '30');
+      return c.json({ error: 'temporarily_unavailable' }, 503);
+    }
     return c.json({ ok: true, totals, blocked });
   });
 
-  /** Lightweight blocking state for storefront scripts. */
+  /**
+   * Lightweight blocking state for storefront scripts. Fails OPEN (blocked: false) when Redis
+   * is unavailable: a data-layer incident must never block merchants' storefronts.
+   */
   r.get('/quota', async (c) => {
     const app = c.get('app');
-    const reason = await ctx.redis.get(blockedKey(app.config.slug, c.get('shop')));
+    let reason: string | null;
+    try {
+      reason = await withTimeout(
+        ctx.redis.get(blockedKey(app.config.slug, c.get('shop'))),
+        REQUEST_REDIS_TIMEOUT_MS,
+      );
+    } catch (e) {
+      c.get('log').warn({ err: (e as Error).message }, 'quota state unknown: redis unavailable (fail open)');
+      c.header('Cache-Control', 'private, max-age=10');
+      return c.json({ blocked: false, reason: null, degraded: true });
+    }
     c.header('Cache-Control', 'private, max-age=60');
     return c.json({ blocked: reason !== null, reason });
   });

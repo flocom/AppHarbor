@@ -45,6 +45,10 @@ export const EnvSchema = z.object({
     .positive()
     .default(256 * 1024),
   PG_POOL_MAX: z.coerce.number().int().positive().default(5),
+  /** statement_timeout of app-host / worker sessions (0 = none). Migrations are not affected. */
+  PG_STATEMENT_TIMEOUT_MS: z.coerce.number().int().min(0).default(30_000),
+  /** idle_in_transaction_session_timeout of app-host / worker sessions (0 = none). */
+  PG_IDLE_IN_TX_TIMEOUT_MS: z.coerce.number().int().min(0).default(60_000),
   /** Number of HTTP worker processes (cluster). 0 = derive from BUDGET_CPU. */
   APP_HOST_WORKERS: z.coerce.number().int().min(0).default(0),
   BUDGET_CPU: z.coerce.number().positive().optional(),

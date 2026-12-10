@@ -15,6 +15,8 @@ export async function createContext(overrides: Partial<Ctx> = {}): Promise<Ctx> 
       ? { db: overrides.db, pool: overrides.pool }
       : createDb(env.DATABASE_URL, env.PG_POOL_MAX, {
           onRetry: (info) => logger.warn(info, 'postgres unavailable, retrying (failover?)'),
+          statementTimeoutMs: env.PG_STATEMENT_TIMEOUT_MS,
+          idleInTransactionTimeoutMs: env.PG_IDLE_IN_TX_TIMEOUT_MS,
         });
   const redis =
     overrides.redis ??

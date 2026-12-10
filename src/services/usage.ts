@@ -2,6 +2,7 @@ import { sql } from 'kysely';
 import type { Ctx } from '../context.js';
 import type { LoadedApp } from '../config/app-schema.js';
 import { dayKey, monthKey, periodKey } from '../lib/period.js';
+import { withTimeout } from '../lib/redis.js';
 
 /**
  * Redis layout (all counters are INCRBY, never evicted: Redis runs with noeviction + AOF):
@@ -65,14 +66,26 @@ export async function recordUsage(
 /**
  * Current usage per metric. Redis is authoritative in real time; for monthly metrics we take
  * max(redis, consolidated Postgres) so a Redis loss can never reset a merchant's quota.
+ *
+ * `redisTimeoutMs` (display paths only): when Redis does not answer in time, fall back to the
+ * consolidated Postgres values instead of failing. Never used for enforcement, where an
+ * under-count could unblock a shop.
  */
-export async function currentUsage(ctx: Ctx, app: LoadedApp, shop: string): Promise<Record<string, number>> {
+export async function currentUsage(
+  ctx: Ctx,
+  app: LoadedApp,
+  shop: string,
+  opts: { redisTimeoutMs?: number } = {},
+): Promise<Record<string, number>> {
   const slug = app.config.slug;
   const now = ctx.now();
   const metrics = Object.entries(app.config.metrics);
   if (!metrics.length) return {};
   const keys = metrics.map(([metric, m]) => currentKey(slug, shop, metric, periodKey(m.reset, now)));
-  const vals = await ctx.redis.mget(...keys);
+  let vals: (string | null)[];
+  if (opts.redisTimeoutMs === undefined) vals = await ctx.redis.mget(...keys);
+  else
+    vals = await withTimeout(ctx.redis.mget(...keys), opts.redisTimeoutMs).catch(() => keys.map(() => null));
   const out: Record<string, number> = {};
   metrics.forEach(([metric], i) => (out[metric] = Number(vals[i] ?? 0)));
 

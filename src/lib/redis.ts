@@ -76,4 +76,29 @@ export async function acquireLock(
   };
 }
 
+export class RedisTimeoutError extends Error {
+  constructor(ms: number) {
+    super(`redis command timed out after ${ms} ms`);
+  }
+}
+
+/**
+ * Bound how long a request path waits for Redis. ioredis keeps a command queued across
+ * reconnects for up to maxRetriesPerRequest attempts (~15-20 s): fine for jobs, far too long for
+ * an HTTP request. The underlying command is left to settle on its own (its rejection is
+ * swallowed here so it can never surface as an unhandled rejection).
+ */
+export function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  p.catch(() => undefined);
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new RedisTimeoutError(ms)), ms);
+    timer.unref();
+  });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** Request-path budget for a Redis round trip (normally < 1 ms). */
+export const REQUEST_REDIS_TIMEOUT_MS = 1_000;
+
 export type { Redis };

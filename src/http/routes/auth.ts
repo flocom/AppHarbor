@@ -6,7 +6,7 @@ import { exchangeToken, ShopifyHttpError } from '../../shopify/client.js';
 import { getShop, hasUsableToken, saveInstall } from '../../services/shops.js';
 import { refreshSubscription } from '../../services/subscriptions.js';
 import { enforceQuota } from '../../services/quota.js';
-import { acquireLock } from '../../lib/redis.js';
+import { acquireLock, REQUEST_REDIS_TIMEOUT_MS, withTimeout } from '../../lib/redis.js';
 import { effectivePlanKey } from '../../lib/quota.js';
 
 /** How often an admin page load may trigger a subscription refresh from the Admin API. */
@@ -37,13 +37,22 @@ export function authRoutes(ctx: Ctx) {
             const t = await exchangeToken(ctx, app, shop, c.get('idToken'));
             await saveInstall(ctx, slug, shop, t, row?.shop_gid ?? null);
             exchanged = true;
-            const sub = await refreshSubscription(ctx, app, shop, t.access_token);
-            await ctx.redis.set(`subchk:${slug}:${shop}`, '1', 'EX', SUBSCRIPTION_REFRESH_TTL_S);
-            if (sub.appHandle && sub.appHandle !== app.config.app_handle) {
-              log.warn(
-                { configured: app.config.app_handle, actual: sub.appHandle },
-                'app_handle in config differs from Shopify app handle',
-              );
+            // The install is saved: an Admin API hiccup while reading the plan must not fail
+            // the merchant's page load (the plan is refreshed on a later load / by the worker).
+            try {
+              const sub = await refreshSubscription(ctx, app, shop, t.access_token);
+              await withTimeout(
+                ctx.redis.set(`subchk:${slug}:${shop}`, '1', 'EX', SUBSCRIPTION_REFRESH_TTL_S),
+                REQUEST_REDIS_TIMEOUT_MS,
+              ).catch(() => undefined);
+              if (sub.appHandle && sub.appHandle !== app.config.app_handle) {
+                log.warn(
+                  { configured: app.config.app_handle, actual: sub.appHandle },
+                  'app_handle in config differs from Shopify app handle',
+                );
+              }
+            } catch (e) {
+              log.warn({ err: (e as Error).message }, 'subscription refresh after install failed');
             }
           } catch (e) {
             if (e instanceof ShopifyHttpError && e.status === 400) {
@@ -56,19 +65,17 @@ export function authRoutes(ctx: Ctx) {
           }
         }
       } finally {
-        await release?.();
+        await withTimeout(release?.() ?? Promise.resolve(), REQUEST_REDIS_TIMEOUT_MS).catch(() => undefined);
       }
     }
 
     // Refresh the plan on admin load (throttled).
     if (!exchanged) {
-      const fresh = await ctx.redis.set(
-        `subchk:${slug}:${shop}`,
-        '1',
-        'EX',
-        SUBSCRIPTION_REFRESH_TTL_S,
-        'NX',
-      );
+      // Redis unavailable: skip the refresh (serve the cached plan) rather than hammer the Admin API.
+      const fresh = await withTimeout(
+        ctx.redis.set(`subchk:${slug}:${shop}`, '1', 'EX', SUBSCRIPTION_REFRESH_TTL_S, 'NX'),
+        REQUEST_REDIS_TIMEOUT_MS,
+      ).catch(() => null);
       if (fresh === 'OK') {
         try {
           await refreshSubscription(ctx, app, shop);
@@ -97,7 +104,12 @@ export function authRoutes(ctx: Ctx) {
 
 async function waitForLock(ctx: Ctx, key: string): Promise<(() => Promise<void>) | null> {
   for (let i = 0; i < 40; i++) {
-    const release = await acquireLock(ctx.redis, key, 20_000);
+    let release: (() => Promise<void>) | null;
+    try {
+      release = await withTimeout(acquireLock(ctx.redis, key, 20_000), REQUEST_REDIS_TIMEOUT_MS);
+    } catch {
+      return null; // Redis unavailable: proceed without the lock rather than failing the merchant
+    }
     if (release) return release;
     await new Promise((res) => setTimeout(res, 250));
   }

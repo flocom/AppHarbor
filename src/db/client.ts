@@ -12,6 +12,14 @@ export interface CreateDbOptions {
   /** How long connects/statements keep retrying across a failover. Env PG_RETRY_WINDOW_MS. */
   retryWindowMs?: number;
   onRetry?: RetryOptions['onRetry'];
+  /**
+   * Server-side statement_timeout for every session of this pool (0/undefined = none). Bounds a
+   * statement stuck on a lock so it cannot pin one of the few pooled connections forever.
+   * Migrations clear it on their own session.
+   */
+  statementTimeoutMs?: number;
+  /** Server-side idle_in_transaction_session_timeout (a transaction left open is aborted). */
+  idleInTransactionTimeoutMs?: number;
 }
 
 /**
@@ -33,6 +41,10 @@ export function createDb(
     keepAlive: true,
     keepAliveInitialDelayMillis: 10_000,
     application_name: process.env.SERVICE_NAME ?? 'app-host',
+    ...(opts.statementTimeoutMs ? { statement_timeout: opts.statementTimeoutMs } : {}),
+    ...(opts.idleInTransactionTimeoutMs
+      ? { idle_in_transaction_session_timeout: opts.idleInTransactionTimeoutMs }
+      : {}),
   });
   // An idle client whose server went away emits 'error' on the pool; without a listener this
   // would crash the process. The client is already removed from the pool by pg.
