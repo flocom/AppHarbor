@@ -152,6 +152,15 @@ load_env_file() {
 container_of() { dc ps -a -q "$1" 2>/dev/null | head -n 1; }
 image_of_container() { docker inspect -f '{{.Image}}' "$1" 2>/dev/null; }
 image_id() { docker image inspect -f '{{.Id}}' "$1" 2>/dev/null; }
+# Registry (index/manifest) digest of a local image for REPO, which is what cosign verifies. On the
+# classic image store the image ID is the config digest, never signed; on the containerd store the
+# ID already is the index digest. Falls back to the ID when no RepoDigest matches.
+repo_digest_of() {
+  local d
+  d=$(timeout 60 docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$1" 2>/dev/null |
+    awk -v r="$2@" 'index($0, r) == 1 { print substr($0, length(r) + 1); exit }')
+  printf '%s' "${d:-$1}"
+}
 running_hash() { docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$1" 2>/dev/null; }
 desired_hash() { dc config --hash "$1" 2>/dev/null | awk -v s="$1" '$1 == s { print $2 }'; }
 short() { local id=${1#sha256:}; printf '%s' "${id:0:12}"; }
@@ -315,9 +324,10 @@ git_repo() {
   owner=$(stat -c %U "$REPO_DIR")
   if [[ $EUID -eq 0 && $owner != root && $owner != UNKNOWN ]] && command -v runuser >/dev/null; then
     home=$(getent passwd "$owner" | cut -d: -f6)
-    runuser -u "$owner" -- env HOME="${home:-/}" git -C "$REPO_DIR" "$@"
+    # Bounded: a hung remote (network outage, stuck TLS) must never hold the updater lock.
+    timeout "${UPDATE_GIT_TIMEOUT:-300}" runuser -u "$owner" -- env HOME="${home:-/}" GIT_TERMINAL_PROMPT=0 git -C "$REPO_DIR" "$@"
   else
-    git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" "$@"
+    GIT_TERMINAL_PROMPT=0 timeout "${UPDATE_GIT_TIMEOUT:-300}" git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" "$@"
   fi
 }
 
@@ -361,7 +371,7 @@ fetch_sources() {
           log "[dry-run] would build $APP_IMAGE from ${head:0:7}"
         else
           log "building $APP_IMAGE from ${head:0:7}"
-          dc build app-host-blue
+          timeout 3600 docker compose build app-host-blue || die "building $APP_IMAGE failed (or took more than 1 hour)"
           printf '%s\n' "$head" >"$STATE_DIR/built-commit"
         fi
       fi
@@ -375,7 +385,7 @@ fetch_sources() {
         fi
       fi
       log "pulling $APP_IMAGE"
-      docker pull --quiet "$APP_IMAGE" >/dev/null || die "docker pull $APP_IMAGE failed (registry down? private package without docker login?)"
+      timeout 900 docker pull --quiet "$APP_IMAGE" >/dev/null || die "docker pull $APP_IMAGE failed (registry down? private package without docker login?)"
       ;;
     *) die "UPDATE_SOURCE must be 'registry' or 'git' (got '$SOURCE')" ;;
   esac
@@ -526,7 +536,7 @@ app_update() {
   if [[ $NEW_ID != "$OLD_ID" && $SOURCE == registry ]]; then
     set_step "app: verifying the signature of $(short "$NEW_ID")"
     local sig_rc=0
-    verify_signature "$REPO@$NEW_ID" || sig_rc=$?
+    verify_signature "$REPO@$(repo_digest_of "$NEW_ID" "$REPO")" || sig_rc=$?
     if ((sig_rc != 0)); then
       if ((sig_rc == 2)) && [[ $DRY_RUN != 1 ]]; then mark_bad "$NEW_ID" "signature-verification-failed"; fi
       restore_tag
@@ -742,7 +752,11 @@ UPDATE platform_jobs j SET status = 'running', started_at = now()
  WHERE j.id = (SELECT id FROM platform_jobs
                 WHERE status = 'queued' AND kind LIKE 'platform\_%'
                 ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)
-RETURNING j.id, j.kind,
+RETURNING j.id,
+  -- Every column below is constrained to characters that can never contain psql's field
+  -- separator (|) or a newline, so the row cannot be re-split into other fields by a crafted
+  -- payload (defence in depth: the kind CHECK constraint is owned by the console's own role).
+  CASE WHEN j.kind ~ '^platform_[a-z_]{1,40}$' THEN j.kind ELSE 'invalid' END,
   coalesce(j.payload->>'check_only', '') = 'true',
   coalesce(j.payload->>'override_pause', '') = 'true',
   coalesce((SELECT string_agg(c, ',') FROM jsonb_array_elements_text(
@@ -799,7 +813,7 @@ run_job() {
       if [[ -n $comps_csv ]]; then
         IFS=',' read -r -a comps <<<"$comps_csv"
         for c in "${comps[@]}"; do
-          if ! printf '%s\n' "${ALL_COMPONENTS[@]}" | grep -qx "$c"; then
+          if ! printf '%s\n' "${ALL_COMPONENTS[@]}" | grep -qxF -- "$c"; then
             finish_job "$id" failed "{\"error\":$(json_str "unknown component: $c")}"
             return 1
           fi
@@ -846,6 +860,7 @@ run_job() {
   status='done'
   ((rc == 0)) || status=failed
   UPD_STATE=idle UPD_FINISHED=$(ts) UPD_LAST_RESULT=$json
+  [[ -e $STATE_DIR/paused ]] && UPD_STATE=paused
   updater_publish
   finish_job "$id" "$status" "$json"
   UPD_JOB=null
@@ -859,6 +874,15 @@ run_jobs() {
     row=$(claim_job) || return 0
     [[ -n $row ]] || return 0
     IFS='|' read -r id kind check_only override comps target bad <<<"$row"
+    # Second line of defence: every field must have the exact shape claim_job produces before
+    # anything derived from a console payload reaches a command line.
+    if ! [[ $id =~ ^[0-9]+$ && $kind =~ ^(platform_[a-z_]{1,40}|invalid)$ && $check_only =~ ^[tf]$ &&
+      $override =~ ^[tf]$ && $comps =~ ^[a-z,-]*$ && $target =~ ^([0-9]{2})?$ && $bad =~ ^[a-z-]*$ ]]; then
+      err "refusing a malformed job row"
+      if [[ $id =~ ^[0-9]+$ ]]; then finish_job "$id" failed '{"error":"malformed job row"}' || true; fi
+      n=$((n + 1))
+      continue
+    fi
     run_job "$id" "$kind" "$check_only" "$override" "$comps" "$target" "$bad" || true
     n=$((n + 1))
   done
@@ -918,6 +942,9 @@ main() {
   # Restores and major upgrades hold this lock while they flag the database as in maintenance:
   # a flag found now is left over from a killed run.
   rm -f "$STATE_DIR/db-maintenance"
+  # 0600 env files holding secrets (scripts/lib/hostops.sh secret_env_file) are removed by an
+  # EXIT trap; a run killed with SIGKILL leaves them behind. Nobody else can be using them now.
+  rm -f "$STATE_DIR"/.env.??????
   LOG_FILE=$STATE_DIR/last-run.log
   RESULTS_FILE=$STATE_DIR/last-run.results
   : >"$RESULTS_FILE"
@@ -951,6 +978,8 @@ main() {
   local rc=0
   run_all "$check_only" "${comps[@]}" || rc=1
   log "summary: $(tr '\t\n' ' ;' <"$RESULTS_FILE")"
+  # WAL archiving / pg_wal / disk space: alerts on the console's backup card and in the journal.
+  [[ $DRY_RUN == 1 ]] || storage_alerts || true
   # Console jobs queued while this run held the lock start now instead of at the next poll.
   [[ $DRY_RUN == 1 ]] || run_jobs || true
   exit $rc

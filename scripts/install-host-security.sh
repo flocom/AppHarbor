@@ -71,6 +71,42 @@ pool_value() {
 
 ipt() { iptables -w 10 "$@"; }
 
+ip2int() { # dotted IPv4 -> integer
+  local a b c d
+  IFS=. read -r a b c d <<<"$1"
+  printf '%s' $(((10#$a << 24) | (10#$b << 16) | (10#$c << 8) | 10#$d))
+}
+
+in_cidr() { # in_cidr IP CIDR
+  local ip=$1 net=${2%/*} bits=${2#*/} mask
+  [[ $ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  mask=$(((0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF))
+  ((($(ip2int "$ip") & mask) == ($(ip2int "$net") & mask)))
+}
+
+# Anti-lockout: the rules DROP new connections from the pool to the host. If the pool overlapped
+# the host's own LAN (the address it uses for its default route) or the address the admin's SSH
+# session comes from, the admin (or the host's own network) would be cut off. Refuse instead.
+check_no_lockout() {
+  local pool=$1 addr dev ips=() src
+  if command -v ip >/dev/null; then
+    src=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)
+    dev=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)
+    [[ -n $src ]] && ips+=("$src")
+    if [[ -n $dev ]]; then
+      while read -r addr; do ips+=("${addr%/*}"); done < <(ip -4 -o addr show dev "$dev" 2>/dev/null | awk '{ print $4 }')
+    fi
+  fi
+  for addr in ${SSH_CONNECTION:-} ${SSH_CLIENT:-}; do
+    [[ $addr =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && ips+=("$addr")
+  done
+  for addr in "${ips[@]}"; do
+    if in_cidr "$addr" "$pool"; then
+      die "APPS_NETWORK_POOL $pool contains $addr (this host's LAN address or your SSH client): the rules would lock you out. Choose a pool that does not overlap your networks (APPS_NETWORK_POOL in .env)"
+    fi
+  done
+}
+
 # Delete every jump to the chain from PARENT (there may be several after a manual edit).
 unjump() {
   local parent=$1
@@ -81,6 +117,7 @@ apply_rules() {
   local pool=$1
   valid_cidr "$pool" || die "invalid APPS_NETWORK_POOL '$pool' (expected an IPv4 CIDR)"
   command -v iptables >/dev/null || die "iptables is required"
+  check_no_lockout "$pool"
   ipt -N "$CHAIN" 2>/dev/null || ipt -F "$CHAIN"
   # Replies to connections opened by the host, and loopback, are untouched.
   ipt -A "$CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
