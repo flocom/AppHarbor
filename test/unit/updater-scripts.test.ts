@@ -195,3 +195,53 @@ publish_component app-host`,
     expect(s.check_note).toContain('failed before');
   });
 });
+
+describe('redis_wait_sync (Redis rolling update under live writes)', () => {
+  // A fake replication pair: every INFO call is one more instant; the master's offset grows by
+  // WRITES at each instant (live traffic, Sentinel hello messages), and the replica has applied
+  // everything the master had LAG instants earlier. Each `redis_cli_node` call is a separate
+  // `docker compose exec`, so the master and the replica are never read at the same instant.
+  const wait = (writes: number, lag: number, link = 'up') => {
+    const dir = mkdtempSync(join(tmpdir(), 'updater-redis-'));
+    dirs.push(dir);
+    return bash(
+      `${LOGGING}
+sleep() { :; }
+CLOCK=${join(dir, 'clock')}
+echo 0 >"$CLOCK"
+redis_cli_node() {
+  local now
+  now=$(( $(cat "$CLOCK") + 1 ))
+  echo "$now" >"$CLOCK"
+  if [[ $1 == redis-1 ]]; then
+    printf 'role:master\\nmaster_repl_offset:%s\\n' $(( 1000 + now * WRITES ))
+  else
+    printf 'role:slave\\nmaster_link_status:%s\\nslave_repl_offset:%s\\n' "$LINK" $(( 1000 + (now - LAG) * WRITES ))
+  fi
+}
+${fn(PLATFORM, 'redis_wait_sync')}
+redis_wait_sync redis-2 redis-1 2`,
+      { WRITES: String(writes), LAG: String(lag), LINK: link },
+    );
+  };
+
+  it('accepts a replica in sync while the master keeps taking writes', () => {
+    const r = wait(7, 0);
+    expect(r.err).toBe('');
+    expect(r.code).toBe(0);
+  });
+
+  it('accepts an idle pair', () => {
+    expect(wait(0, 0).code).toBe(0);
+  });
+
+  it('refuses a replica that stays behind', () => {
+    const r = wait(7, 3);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain('did not catch up');
+  });
+
+  it('refuses a replica whose link to the master is down', () => {
+    expect(wait(0, 0, 'down').code).toBe(1);
+  });
+});

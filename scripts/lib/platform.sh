@@ -709,15 +709,19 @@ redis_cli_node() {
 }
 redis_master() { dc exec -T "${1:-sentinel-1}" redis-cli -p 26379 sentinel get-master-addr-by-name apphost </dev/null 2>/dev/null | head -n 1 | tr -d '\r'; }
 
-# wait until NODE is a replica in sync with MASTER (same replication offset, link up)
+# wait until NODE is a replica in sync with MASTER: link up, and NODE has applied everything
+# MASTER had when it was read just before. The two are read by separate `docker compose exec`
+# calls, a few hundred ms apart: under live writes (and Sentinel's hello messages every 2 s) the
+# master's offset has moved on by then, so an equality test never passed on a busy master.
 redis_wait_sync() {
-  local node=$1 master=$2 timeout=${3:-120} start mo ro link
+  local node=$1 master=$2 timeout=${3:-120} start mo ro link info
   start=$(date +%s)
   while (($(date +%s) - start < timeout)); do
-    link=$(redis_cli_node "$node" info replication | awk -F: '/^master_link_status:/ { print $2 }')
     mo=$(redis_cli_node "$master" info replication | awk -F: '/^master_repl_offset:/ { print $2 }')
-    ro=$(redis_cli_node "$node" info replication | awk -F: '/^slave_repl_offset:/ { print $2 }')
-    if [[ $link == up && -n $mo && $mo == "$ro" ]]; then return 0; fi
+    info=$(redis_cli_node "$node" info replication)
+    link=$(awk -F: '/^master_link_status:/ { print $2 }' <<<"$info")
+    ro=$(awk -F: '/^slave_repl_offset:/ { print $2 }' <<<"$info")
+    if [[ $link == up && $mo =~ ^[0-9]+$ && $ro =~ ^[0-9]+$ ]] && ((ro >= mo)); then return 0; fi
     sleep 1
   done
   err "$node did not catch up with $master within ${timeout}s"
