@@ -393,7 +393,9 @@ describe('runtime helpers', () => {
     const rules = redisAclRules('shop', 'pw');
     expect(rules).toContain('~app:shop:*');
     expect(rules).toContain('&app:shop:*');
-    for (const r of ['reset', '-@dangerous', '-keys', '-scan', '-pubsub', '-function'])
+    // CLIENT TRACKING ... BCAST PREFIX app:other: streams other tenants' key names as they change
+    // (Redis 7.4 does not check BCAST prefixes against the user's key patterns).
+    for (const r of ['reset', '-@dangerous', '-keys', '-scan', '-pubsub', '-function', '-client|tracking'])
       expect(rules).toContain(r);
     expect(rules.join(' ')).not.toContain('pw ');
     expect(parseRedisNodes('r1:6379, r2:6380', 'redis://x')).toEqual([

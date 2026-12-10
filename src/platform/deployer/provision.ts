@@ -56,6 +56,9 @@ export function redisAclRules(slug: string, password: string): string[] {
     '-move',
     '-script|flush',
     '-script|kill',
+    // CLIENT TRACKING ... BCAST PREFIX <other>: Redis does not check broadcast prefixes against
+    // the key patterns, so it would stream every tenant's (and the platform's) key names.
+    '-client|tracking',
   ];
 }
 

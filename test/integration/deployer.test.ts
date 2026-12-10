@@ -694,6 +694,10 @@ describe('data provisioning (real PostgreSQL / Redis)', () => {
       await expect(r.scan('0')).rejects.toThrow(/NOPERM/);
       await expect(r.flushall()).rejects.toThrow(/NOPERM/);
       await expect(r.call('CONFIG', 'GET', '*')).rejects.toThrow(/NOPERM/);
+      // Broadcast tracking would push other tenants' key names on every write.
+      await expect(r.call('CLIENT', 'TRACKING', 'on', 'BCAST', 'PREFIX', 'app:other:')).rejects.toThrow(
+        /NOPERM/,
+      );
     } finally {
       r.disconnect();
     }
