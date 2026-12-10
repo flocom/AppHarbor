@@ -216,6 +216,37 @@ wait_healthy() {
 
 show_logs() { dc logs --no-color --tail 30 "$1" 2>&1 | sed 's/^/    | /' >&2 || true; }
 
+# ready_via_proxy SERVICE: /readyz of an app-host (Postgres + Redis reachable), asked from a proxy.
+ready_via_proxy() {
+  local p
+  for p in proxy proxy-2; do
+    [[ -n $(container_of "$p") ]] || continue
+    dc exec -T "$p" wget -q -O /dev/null -T 5 "http://$1:3000/readyz" 2>/dev/null
+    return
+  done
+  return 1
+}
+
+# ready_gate SERVICE: /healthz only says the process serves HTTP. An image that cannot reach
+# Postgres or Redis (wrong client config, missing variable, driver regression) passes it while
+# failing most real requests: wait up to READY_TIMEOUT for /readyz. If it never gets ready, the
+# image is blamed only when the other colour (previous image) is ready: when both fail it is an
+# outage of the data layer, which neither a rollback nor a "bad image" mark would fix.
+ready_gate() {
+  local svc=$1 peer deadline=$((SECONDS + READY_TIMEOUT))
+  while ((SECONDS < deadline)); do
+    ready_via_proxy "$svc" && return 0
+    sleep 2
+  done
+  case $svc in app-host-blue) peer=app-host-green ;; *) peer=app-host-blue ;; esac
+  if ready_via_proxy "$peer"; then
+    err "$svc is healthy but its /readyz failed for ${READY_TIMEOUT}s while $peer is ready: the new image cannot reach its data stores"
+    show_logs "$svc"
+    return 1
+  fi
+  warn "$svc: /readyz failing, but $peer is not ready either (data layer down?): not blaming the image"
+}
+
 # Every proxy must reach the new container by name (Docker DNS updated) and get 200 on
 # /healthz; then give Caddy's 1s active health check time to put it back in rotation.
 settle_behind_proxy() {
@@ -253,6 +284,7 @@ run_budget() {
 
 recreate() {
   log "recreating $1"
+  reap_leftovers "$1"
   dc up -d --no-deps --force-recreate "$1"
 }
 
@@ -264,7 +296,7 @@ update_service() {
     show_logs "$svc"
     return 1
   fi
-  case $svc in app-host-*) settle_behind_proxy "$svc" || return 1 ;; esac
+  case $svc in app-host-*) { settle_behind_proxy "$svc" && ready_gate "$svc"; } || return 1 ;; esac
   log "$svc is healthy on $(short "$NEW_ID")"
 }
 
@@ -319,7 +351,11 @@ rollback() {
 is_git_checkout() { command -v git >/dev/null && git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; }
 
 # Run git as the owner of the checkout (root running git would leave root-owned files behind).
-git_repo() {
+# In a subshell with umask 022: the systemd units run with UMask=0077, and a file git rewrites
+# under it would become 0600, unreadable by the non-root containers that bind-mount it (Caddyfile
+# for caddy, haproxy.cfg for haproxy, the redis scripts): the next reload or restart would fail.
+git_repo() (
+  umask 022
   local owner home
   owner=$(stat -c %U "$REPO_DIR")
   if [[ $EUID -eq 0 && $owner != root && $owner != UNKNOWN ]] && command -v runuser >/dev/null; then
@@ -329,7 +365,7 @@ git_repo() {
   else
     GIT_TERMINAL_PROMPT=0 timeout "${UPDATE_GIT_TIMEOUT:-300}" git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" "$@"
   fi
-}
+)
 
 # git_update -> 0 updated or already current, 1 failure
 git_update() {
@@ -385,7 +421,11 @@ fetch_sources() {
         fi
       fi
       log "pulling $APP_IMAGE"
-      timeout 900 docker pull --quiet "$APP_IMAGE" >/dev/null || die "docker pull $APP_IMAGE failed (registry down? private package without docker login?)"
+      if ! timeout 900 docker pull --quiet "$APP_IMAGE" >/dev/null; then
+        # Recorded, or the console's last result would just lack the app tier.
+        result_add app-host check-failed "docker pull failed (registry unreachable or rate-limited); retried next run"
+        die "docker pull $APP_IMAGE failed (registry down? private package without docker login?)"
+      fi
       ;;
     *) die "UPDATE_SOURCE must be 'registry' or 'git' (got '$SOURCE')" ;;
   esac
@@ -553,6 +593,7 @@ app_update() {
   # component list) the services of the app tier no longer all run OLD_ID.
   local -A prev_img=()
   for svc in "${want[@]}"; do
+    [[ $DRY_RUN == 1 ]] || reap_leftovers "$svc"
     cid=$(container_of "$svc")
     [[ -n $cid ]] && prev_img[$svc]=$(image_of_container "$cid")
     if is_control_plane "$svc" && already_unhealthy "$cid"; then
@@ -563,6 +604,10 @@ app_update() {
     elif [[ -z $cid ]]; then
       todo+=("$svc")
       reasons+=("$svc missing")
+    elif [[ $(docker inspect -f '{{.State.Status}}' "$cid" 2>/dev/null) != running ]]; then
+      # Stopped by an interrupted run (or by hand): an up-to-date image does not make it serve.
+      todo+=("$svc")
+      reasons+=("$svc not running")
     elif [[ $(image_of_container "$cid") != "$NEW_ID" ]]; then
       todo+=("$svc")
       reasons+=("$svc image $(short "$(image_of_container "$cid")") -> $(short "$NEW_ID")")
@@ -920,6 +965,7 @@ main() {
   PULL_REPO=${UPDATE_PULL_REPO:-1}
   SKIP_PULL=${UPDATE_SKIP_PULL:-0}
   SETTLE=${UPDATE_SETTLE_SECONDS:-5}
+  READY_TIMEOUT=30 # app-host /readyz after /healthz (ready_gate)
   VERIFY_SIG=${UPDATE_VERIFY_SIGNATURE:-1}
   STATE_DIR=${UPDATE_STATE_DIR:-$REPO_DIR/.update-state}
   BAD_FILE=$STATE_DIR/bad-images

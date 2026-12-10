@@ -591,10 +591,18 @@ server: apphost-autoupdate.timer (every 5 min) ──► scripts/auto-update.sh
   2. nothing new? "up to date"
   3. tag the running image <repo>:rollback, re-run the budget container
   4. recreate app-host-blue ── it drains (/healthz 503 to the proxy probe, Caddy routes everything
-     to green within ~1s, in-flight requests finish) ── new blue healthy ── same for green ── worker
-  5. a recreated service not healthy within UPDATE_HEALTH_TIMEOUT ──► it (and anything already
-     updated in this run) goes back to the previous image, the new image is marked bad, exit 1
+     to green within ~1s, in-flight requests finish) ── new blue healthy, then /readyz (Postgres +
+     Redis reachable) within 30 s ── same for green ── worker
+  5. a recreated service not healthy within UPDATE_HEALTH_TIMEOUT, or an app-host whose /readyz
+     keeps failing while the other colour is ready ──► it (and anything already updated in this
+     run) goes back to the previous image, the new image is marked bad, exit 1 (both colours not
+     ready = data layer outage: the image is not blamed)
 ```
+
+An updater killed in the middle of a run (`systemctl stop`, the unit's timeout, a reboot) can leave
+a service stopped, or the temporary `<id>_<name>` container of an interrupted `docker compose`
+recreation behind: the next run removes such leftovers and recreates any app service that is not
+running, even when it already has the right image.
 
 How it stays up: Caddy (`docker/caddy/Caddyfile`) health-checks both colours every second and
 retries a request that cannot reach one colour on the other (`lb_try_duration 15s`). On SIGTERM an
@@ -703,7 +711,9 @@ fallback mirror when Docker Hub rate-limits), records the new pin in a managed b
 | `cloudflared` | newest release                 | `cloudflared-1`, wait connected, `cloudflared-2`                          |
 
 A component that does not come back healthy is rolled back to its previous pin and the new digest
-is marked bad. **The PostgreSQL major version is never changed automatically** (16 stays 16, see
+is marked bad. After a successful rollout the previous image is deleted (unless a container still
+uses it): `docker image prune` keeps digest-pinned images, so each update would otherwise leave it
+on disk for good. **The PostgreSQL major version is never changed automatically** (16 stays 16, see
 [PostgreSQL major upgrades](#postgresql-major-upgrades)). A pin you set yourself outside the
 managed block is respected: that component is only reported.
 

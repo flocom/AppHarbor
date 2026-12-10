@@ -121,9 +121,12 @@ registry_tags() {
   esac
   hdr=$(curl -fsS -m 20 -o /dev/null -D - "https://$host/v2/" 2>/dev/null || curl -sS -m 20 -o /dev/null -D - "https://$host/v2/" 2>/dev/null)
   if [[ $hdr =~ [Ww]ww-[Aa]uthenticate:\ Bearer\ realm=\"([^\"]+)\"(,service=\"([^\"]+)\")? ]]; then
-    local realm=${BASH_REMATCH[1]} service=${BASH_REMATCH[3]}
-    token=$(curl -fsS -m 20 -G "$realm" --data-urlencode "service=$service" --data-urlencode "scope=repository:$path:pull" 2>/dev/null |
-      grep -o '"\(token\|access_token\)":"[^"]*"' | head -n 1 | sed 's/^"[a-z_]*":"//; s/"$//')
+    local realm=${BASH_REMATCH[1]} service=${BASH_REMATCH[3]} auth
+    # Parsed without a pipeline: `grep | head -n 1` under the updater's pipefail + errexit died of
+    # SIGPIPE on Docker Hub's answer (a ~5 KB `token` plus the same `access_token`), so every
+    # tag-tracked Docker Hub component (cloudflared) always read as "registry unreachable".
+    auth=$(curl -fsS -m 20 -G "$realm" --data-urlencode "service=$service" --data-urlencode "scope=repository:$path:pull" 2>/dev/null) || auth=
+    [[ $auth =~ \"(token|access_token)\":\"([^\"]+)\" ]] && token=${BASH_REMATCH[2]}
   fi
   # Registries page the list (quay.io: 100 tags per page) and announce the next page in a
   # `Link: <...>; rel="next"` header; follow it (bounded).
@@ -442,10 +445,16 @@ SQL
 }
 
 publish_component() {
-  local comp=$1 checked=${2:-1} json
+  local comp=$1 checked=${2:-1} json avail note
   json="{\"current_version\":$(json_str "${CHK_CUR_VER[$comp]:-}"),\"current_digest\":$(json_str "${CHK_CUR_DIGEST[$comp]:-}"),\"current_ref\":$(json_str "${CHK_CUR_REF[$comp]:-}")"
   if ((checked)); then
-    json+=",\"available_version\":$(json_str "${CHK_NEW_VER[$comp]:-}"),\"available_digest\":$(json_str "${CHK_NEW_DIGEST[$comp]:-}"),\"update_available\":$(json_bool "${CHK_AVAIL[$comp]:-0}"),\"last_checked_at\":$(json_str "$(ts)"),\"check_note\":$(json_str "${CHK_NOTE[$comp]:-}")"
+    avail=${CHK_AVAIL[$comp]:-0} note=${CHK_NOTE[$comp]:-}
+    # An image that already failed (rollout rolled back, signature refused) is skipped by every
+    # run until a newer one is published: do not show it to the operator as an update to apply.
+    if [[ $avail == 1 ]] && { platform_is_bad "${CHK_NEW_REF[$comp]:-}" || platform_is_bad "${CHK_NEW_DIGEST[$comp]:-}"; }; then
+      avail=0 note="newest image $(short "${CHK_NEW_DIGEST[$comp]:-}") failed before (rolled back or refused): skipped until a newer one is published"
+    fi
+    json+=",\"available_version\":$(json_str "${CHK_NEW_VER[$comp]:-}"),\"available_digest\":$(json_str "${CHK_NEW_DIGEST[$comp]:-}"),\"update_available\":$(json_bool "$avail"),\"last_checked_at\":$(json_str "$(ts)"),\"check_note\":$(json_str "$note")"
   else
     # check failed: keep the last known "available" info, record why and when
     json+=",\"check_note\":$(json_str "check failed: ${CHK_NOTE[$comp]:-unknown}"),\"last_check_failed_at\":$(json_str "$(ts)")"
@@ -605,9 +614,25 @@ own_image_update() {
 # ---------------------------------------------------------------------------------------------
 # Rolling procedures. Each returns 0 when every service runs the new image and is healthy.
 # ---------------------------------------------------------------------------------------------
+# reap_leftovers SERVICE: `docker compose up --force-recreate` creates the new container under a
+# temporary name (<12 hex>_<name>), stops and removes the old one, then renames and starts the new
+# one. An updater killed in between (systemd stop or timeout, kill -9, reboot) leaves that
+# temporary container behind, never started; container_of may then pick it, so the service read
+# as "up to date" while it was down, and the next recreate left it in "created" (healthy never).
+reap_leftovers() {
+  local cid name
+  for cid in $(dc ps -a -q "$1" 2>/dev/null); do
+    name=$(docker inspect -f '{{.Name}}' "$cid" 2>/dev/null) || continue
+    [[ $name =~ ^/[0-9a-f]{12}_ ]] || continue
+    warn "$1: removing ${name#/}, left over by an interrupted recreation"
+    docker rm -f "$cid" >/dev/null 2>&1 || true
+  done
+}
+
 recreate_wait() {
   local svc=$1 timeout=${2:-$HEALTH_TIMEOUT}
   log "recreating $svc"
+  reap_leftovers "$svc"
   dc up -d --no-deps --force-recreate "$svc" >/dev/null 2>&1 || return 1
   wait_healthy "$svc" "$timeout" || {
     show_logs "$svc"
@@ -901,6 +926,10 @@ update_component() {
   if ((rc == 0)); then
     log "$comp updated to ${CHK_NEW_VER[$comp]} ($new_ref)"
     result_add "$comp" updated "${CHK_CUR_VER[$comp]} -> ${CHK_NEW_VER[$comp]}"
+    # The previous image was the rollback target of this run only: drop it, or every platform
+    # update leaves 50-650 MB behind for good (`image prune` keeps digest-referenced images).
+    # Docker refuses while a container still uses it; it can be pulled again by its digest.
+    if [[ $old_ref != "$new_ref" && $old_ref == *@sha256:* ]]; then docker image rm "$old_ref" >/dev/null 2>&1 || true; fi
     return 0
   fi
   set_state rolling_back
