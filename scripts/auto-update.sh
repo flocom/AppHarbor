@@ -152,6 +152,15 @@ load_env_file() {
 container_of() { dc ps -a -q "$1" 2>/dev/null | head -n 1; }
 image_of_container() { docker inspect -f '{{.Image}}' "$1" 2>/dev/null; }
 image_id() { docker image inspect -f '{{.Id}}' "$1" 2>/dev/null; }
+# Registry (index/manifest) digest of a local image for REPO, which is what cosign verifies. On the
+# classic image store the image ID is the config digest, never signed; on the containerd store the
+# ID already is the index digest. Falls back to the ID when no RepoDigest matches.
+repo_digest_of() {
+  local d
+  d=$(timeout 60 docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$1" 2>/dev/null |
+    awk -v r="$2@" 'index($0, r) == 1 { print substr($0, length(r) + 1); exit }')
+  printf '%s' "${d:-$1}"
+}
 running_hash() { docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$1" 2>/dev/null; }
 desired_hash() { dc config --hash "$1" 2>/dev/null | awk -v s="$1" '$1 == s { print $2 }'; }
 short() { local id=${1#sha256:}; printf '%s' "${id:0:12}"; }
@@ -527,7 +536,7 @@ app_update() {
   if [[ $NEW_ID != "$OLD_ID" && $SOURCE == registry ]]; then
     set_step "app: verifying the signature of $(short "$NEW_ID")"
     local sig_rc=0
-    verify_signature "$REPO@$NEW_ID" || sig_rc=$?
+    verify_signature "$REPO@$(repo_digest_of "$NEW_ID" "$REPO")" || sig_rc=$?
     if ((sig_rc != 0)); then
       if ((sig_rc == 2)) && [[ $DRY_RUN != 1 ]]; then mark_bad "$NEW_ID" "signature-verification-failed"; fi
       restore_tag
@@ -851,6 +860,7 @@ run_job() {
   status='done'
   ((rc == 0)) || status=failed
   UPD_STATE=idle UPD_FINISHED=$(ts) UPD_LAST_RESULT=$json
+  [[ -e $STATE_DIR/paused ]] && UPD_STATE=paused
   updater_publish
   finish_job "$id" "$status" "$json"
   UPD_JOB=null

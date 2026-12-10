@@ -11,7 +11,7 @@ set -uo pipefail
 SLICE=shopify-apps.slice
 PROJECT=${COMPOSE_PROJECT_NAME:-shopify-app-host}
 BUDGET_VOLUME=${PROJECT}_budget
-IMAGE=${APP_IMAGE:-shopify-app-host:local}
+IMAGE=${APP_IMAGE:-ghcr.io/flocom/appharbor:latest}
 
 section() { printf '\n=== %s ===\n' "$*"; }
 
