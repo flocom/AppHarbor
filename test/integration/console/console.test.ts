@@ -214,6 +214,9 @@ describe('apps, jobs, env vars, step-up and audit', () => {
     expect(dup.status).toBe(409);
     const bad = await admin.post('/api/apps', { name: 'Bad', slug: 'Bad_Slug', repo_full_name: 'octo/x' });
     expect(bad.status).toBe(400);
+    // The app-host's own hostname (PUBLIC_URL) can never be claimed by an app.
+    const hub = await admin.post('/api/apps', { name: 'Hub', slug: 'hub', repo_full_name: 'octo/x' });
+    expect(hub.status).toBe(409);
   });
 
   it('encrypts env vars at rest (AAD bound) and enqueues one config deploy', async () => {

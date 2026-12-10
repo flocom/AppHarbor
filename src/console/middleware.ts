@@ -1,5 +1,6 @@
 import type { MiddlewareHandler } from 'hono';
 import { randomUUID } from 'node:crypto';
+import { clientIp } from '../http/middleware/common.js';
 import { logger } from '../lib/logger.js';
 import { hitRateLimit } from '../lib/rate-limit.js';
 import type { ConsoleCtx } from './context.js';
@@ -35,13 +36,9 @@ export function requestContext(): MW {
   return async (c, next) => {
     const requestId = c.req.header('cf-ray') ?? randomUUID();
     // Behind Cloudflare: CF-Connecting-IP is set by Cloudflare (the proxy forwards it).
-    const ip = (
-      c.req.header('cf-connecting-ip') ??
-      c.req.header('x-forwarded-for')?.split(',')[0] ??
-      'unknown'
-    )
-      .trim()
-      .slice(0, 64);
+    // Same rule as the app-host: CF-Connecting-IP, else the rightmost public X-Forwarded-For hop
+    // (the leftmost entry is client-controlled and would let a caller dodge the rate limit).
+    const ip = clientIp(c).slice(0, 64);
     c.set('requestId', requestId);
     c.set('ip', ip);
     c.set('log', logger.child({ service: 'console', req_id: requestId }));

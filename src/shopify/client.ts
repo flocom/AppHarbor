@@ -81,7 +81,10 @@ export interface GraphqlResult<T> {
   errors?: { message: string; extensions?: { code?: string } }[];
 }
 
-/** Admin GraphQL call with retry on throttling / transient errors. */
+/**
+ * Admin GraphQL call with retry on throttling / transient errors. All attempts share one overall
+ * deadline (default 30 s) so a slow Shopify never holds a merchant request for minutes.
+ */
 export async function adminGraphql<T>(
   ctx: Ctx,
   app: LoadedApp,
@@ -89,18 +92,22 @@ export async function adminGraphql<T>(
   accessToken: string,
   query: string,
   variables: Record<string, unknown> = {},
+  opts: { deadlineMs?: number } = {},
 ): Promise<T> {
   const url = `${shopBaseUrl(ctx, shop)}/admin/api/${app.config.api_version}/graphql.json`;
+  const deadline = Date.now() + (opts.deadlineMs ?? 30_000);
   let lastErr: unknown;
   for (let attempt = 0; attempt < 4; attempt++) {
     if (attempt > 0) await new Promise((r) => setTimeout(r, 250 * 2 ** attempt));
+    const remaining = deadline - Date.now();
+    if (remaining < 500) break;
     let res: Response;
     try {
       res = await ctx.fetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-shopify-access-token': accessToken },
         body: JSON.stringify({ query, variables }),
-        signal: AbortSignal.timeout(20_000),
+        signal: AbortSignal.timeout(Math.min(20_000, remaining)),
       });
     } catch (e) {
       lastErr = e;

@@ -23,6 +23,8 @@ export const ConsoleEnvSchema = z.object({
     .string()
     .transform((s) => s.trim().toLowerCase())
     .pipe(z.string().regex(HOSTNAME_RE, 'CONSOLE_HOSTNAME must be a bare hostname (no scheme, no port)')),
+  /** App-host public URL (optional): its host can never be claimed by an app. */
+  PUBLIC_URL: z.preprocess((v) => (v === '' ? undefined : v), z.string().url().optional()),
   /** Base domain of the deployed apps: <slug>.<PLATFORM_BASE_DOMAIN>. */
   PLATFORM_BASE_DOMAIN: z
     .string()

@@ -146,7 +146,8 @@ export function appRoutes(ctx: ConsoleCtx) {
   r.post('/', async (c) => {
     const input = await body(c, createAppSchema);
     const hostname = appHostname(input.slug, ctx.env.PLATFORM_BASE_DOMAIN);
-    if (hostname === ctx.env.CONSOLE_HOSTNAME) fail(409, 'slug_taken');
+    const appHostHost = ctx.env.PUBLIC_URL ? new URL(ctx.env.PUBLIC_URL).hostname.toLowerCase() : null;
+    if (hostname === ctx.env.CONSOLE_HOSTNAME || hostname === appHostHost) fail(409, 'slug_taken');
     let id: string;
     try {
       const row = await ctx.db

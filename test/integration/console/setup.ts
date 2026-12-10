@@ -26,6 +26,7 @@ export async function setupConsole(
     LOG_LEVEL: 'silent',
     CONSOLE_HOSTNAME: HOST,
     PLATFORM_BASE_DOMAIN: 'apps.example.com',
+    PUBLIC_URL: 'https://hub.apps.example.com',
     CF_ACCESS_TEAM_DOMAIN: TEAM,
     CF_ACCESS_AUD: AUD,
     DATABASE_URL:
