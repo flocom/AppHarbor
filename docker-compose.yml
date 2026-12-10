@@ -392,7 +392,17 @@ services:
   # capabilities, a read-only root filesystem, and only the database nodes can reach it (dcs).
   # ---------------------------------------------------------------------------
   etcd:
-    image: ${ETCD_IMAGE:-quay.io/coreos/etcd:v3.6.8@sha256:b88bf32c663e2599bd3742ded6cd9106431288528c0d2c9425fb03f348f59419}
+    # Official etcd binaries (ETCD_IMAGE, pinned and watched by the updater) under a supervisor
+    # that sets corrupted data aside and starts an empty member on its own: Patroni re-creates
+    # its keys from the running cluster (docker/etcd/). Built locally like the PostgreSQL image.
+    image: ${ETCD_LOCAL_IMAGE:-apphost-etcd:local}
+    pull_policy: missing
+    build:
+      context: docker/etcd
+      args:
+        ETCD_IMAGE: ${ETCD_IMAGE:-quay.io/coreos/etcd:v3.6.8@sha256:b88bf32c663e2599bd3742ded6cd9106431288528c0d2c9425fb03f348f59419}
+        PG_BASE_IMAGE: ${PG_BASE_IMAGE:-postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37}
+    init: true
     command:
       - etcd
       - --name=etcd
@@ -406,6 +416,9 @@ services:
       - --auto-compaction-mode=periodic
       - --auto-compaction-retention=1h
       - --quota-backend-bytes=268435456
+      # Single member: this mostly documents intent (the hash check compares with peers); the
+      # repair of a corrupted member is done by etcd-guard.
+      - --feature-gates=InitialCorruptCheck=true
       - --log-level=warn
     volumes:
       - etcd-data:/var/lib/etcd

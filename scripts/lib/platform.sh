@@ -194,7 +194,11 @@ svc_config() {
 current_pin() {
   local comp=$1 svc
   svc=${COMP_SERVICES[$comp]%% *}
-  if [[ $comp == postgres ]]; then svc_config "$svc" PG_BASE_IMAGE; else svc_config "$svc" image; fi
+  case $comp in
+    postgres) svc_config "$svc" PG_BASE_IMAGE ;; # built locally on this base
+    etcd) svc_config "$svc" ETCD_IMAGE ;;        # built locally from these binaries
+    *) svc_config "$svc" image ;;
+  esac
 }
 
 env_file_path() { printf '%s' "${APPHOST_ENV_FILE:-$REPO_DIR/.env}"; }
@@ -802,22 +806,57 @@ roll_postgres() {
   pgha_on "$replica" wait-sync "$leader" 120 >/dev/null || return 1
 }
 
+# local_build_tag REF PREFIX: print a local-only tag of REF (repo:tag@sha256:...), which must be
+# present locally. BuildKit resolves a `name@digest` FROM against the registry even when the
+# image is already local (and Docker Hub rate-limits): builds use such a tag instead, same bytes.
+# Docker resolves `name@digest` locally only for an image pulled with that digest, so a found
+# image IS the pinned one, on the classic image store (where the image ID is the config digest,
+# never the manifest digest) as on the containerd store.
+local_build_tag() {
+  local ref=$1 prefix=$2 digest tag
+  digest=$(ref_digest "$ref")
+  [[ -n $digest && -n $(image_id "$ref") ]] || return 1
+  tag="$prefix:${digest#sha256:}"
+  tag=${tag:0:${#prefix}+25}
+  docker tag "$ref" "$tag" >/dev/null || return 1
+  printf '%s' "$tag"
+}
+
+# The etcd image is built locally: the official binaries (ETCD_IMAGE) on the PostgreSQL base
+# image, under the etcd-guard supervisor (docker/etcd/).
+build_etcd() {
+  local etcd_ref=$1 base img local_etcd local_base rc=0
+  img=$(svc_config etcd image)
+  base=$(svc_config etcd PG_BASE_IMAGE)
+  set_step "etcd: building $img from $etcd_ref"
+  fetch_image "$base" || {
+    err "etcd: cannot pull the base image $base"
+    return 1
+  }
+  local_etcd=$(local_build_tag "$etcd_ref" apphost-etcd-bin) || {
+    err "etcd: $etcd_ref is not present locally with the pinned digest"
+    return 1
+  }
+  local_base=$(local_build_tag "$base" apphost-etcd-base) || {
+    err "etcd: base image $base is not present locally with the pinned digest"
+    docker rmi "$local_etcd" >/dev/null 2>&1
+    return 1
+  }
+  DOCKER_BUILDKIT=1 timeout 900 docker build -q --build-arg "ETCD_IMAGE=$local_etcd" --build-arg "PG_BASE_IMAGE=$local_base" \
+    --label "org.opencontainers.image.base.name=$etcd_ref" -t "$img" "$REPO_DIR/docker/etcd" >/dev/null || rc=1
+  docker rmi "$local_etcd" "$local_base" >/dev/null 2>&1 || true
+  return $rc
+}
+
 # The PostgreSQL image is built locally on top of the pinned official image.
 build_patroni() {
-  local base=$1 img digest local_base rc=0
+  local base=$1 img local_base rc=0
   img=${2:-$(svc_config pg-1 image)}
   set_step "postgres: building $img on $base"
-  # BuildKit resolves a `name@digest` FROM against the registry even when the image is already
-  # local (and Docker Hub rate-limits). Build from a local-only tag of the image fetched and
-  # digest-checked by fetch_image instead: no registry round trip, same bytes.
-  digest=$(ref_digest "$base")
-  [[ -n $digest && $(image_id "$base") == "$digest" ]] || {
+  local_base=$(local_build_tag "$base" apphost-patroni-base) || {
     err "postgres: base image $base is not present locally with the pinned digest"
     return 1
   }
-  local_base="apphost-patroni-base:${digest#sha256:}"
-  local_base=${local_base:0:42}
-  docker tag "$base" "$local_base" || return 1
   local secret=()
   [[ -n ${UPDATE_BUILD_CA_FILE:-} && -r ${UPDATE_BUILD_CA_FILE:-} ]] && secret=(--secret "id=build_ca,src=$UPDATE_BUILD_CA_FILE")
   DOCKER_BUILDKIT=1 timeout 1800 docker build -q "${secret[@]}" --build-arg "PG_BASE_IMAGE=$local_base" \
@@ -838,12 +877,12 @@ update_component() {
     result_add "$comp" failed "pull failed"
     return 1
   }
-  if [[ $comp == postgres ]]; then
-    img=$(svc_config pg-1 image)
+  if [[ $comp == postgres || $comp == etcd ]]; then
+    if [[ $comp == postgres ]]; then img=$(svc_config pg-1 image); else img=$(svc_config etcd image); fi
     old_img_ref=$(image_repo "$img"):rollback
     [[ -n $(image_id "$img") ]] && docker tag "$img" "$old_img_ref"
-    build_patroni "$new_ref" || {
-      err "postgres: image build failed"
+    if [[ $comp == postgres ]]; then build_patroni "$new_ref"; else build_etcd "$new_ref"; fi || {
+      err "$comp: image build failed"
       [[ -n $(image_id "$old_img_ref") ]] && docker tag "$old_img_ref" "$img"
       result_add "$comp" failed "build failed"
       return 1
@@ -867,7 +906,7 @@ update_component() {
   set_state rolling_back
   err "$comp: rollout failed, rolling back to $old_ref"
   write_pin "$var" "$old_ref" || true
-  [[ $comp == postgres && -n $old_img_ref && -n $(image_id "$old_img_ref") ]] && docker tag "$old_img_ref" "$img"
+  [[ -n $old_img_ref && -n $(image_id "$old_img_ref") ]] && docker tag "$old_img_ref" "$img"
   local back=0
   case $comp in
     etcd) roll_etcd || back=1 ;;
@@ -955,6 +994,7 @@ platform_run() {
 # ---------------------------------------------------------------------------------------------
 storage_alerts() {
   local row='' failed='' last_failed='' last_ok='' failing=f wal_mb='' msgs=() json docker_root free_pct='' m
+  local q='' q_at='' q_reason='' q_epoch dcs_repair=null
   row=$(PSQL_TIMEOUT=15 psql_leader 2>/dev/null <<'SQL'
 SET log_statement = 'none';
 SELECT failed_count,
@@ -980,8 +1020,20 @@ SQL
       free_pct=
     fi
   fi
+  # etcd-guard (docker/etcd/) sets corrupted etcd data aside and starts an empty member on its
+  # own. No action is needed, but a repair in the last 7 days is reported (disk health hint).
+  q=$([[ -n $(container_of etcd) ]] && dc exec -T etcd tail -n 1 /var/lib/etcd/guard/quarantine.log </dev/null 2>/dev/null | tr -d '\r')
+  if [[ $q =~ ^([0-9]{8})T([0-9]{2})([0-9]{2})([0-9]{2})Z\ (.+)$ ]]; then
+    q_at="${BASH_REMATCH[1]:0:4}-${BASH_REMATCH[1]:4:2}-${BASH_REMATCH[1]:6:2}T${BASH_REMATCH[2]}:${BASH_REMATCH[3]}:${BASH_REMATCH[4]}Z"
+    q_reason=${BASH_REMATCH[5]:0:300}
+    q_epoch=$(date -u -d "$q_at" +%s 2>/dev/null) || q_epoch=0
+    if (($(date +%s) - q_epoch < 7 * 86400)); then
+      warn "etcd data was corrupted and automatically reset at $q_at ($q_reason); check the disk (dmesg, SMART)"
+      dcs_repair="{\"at\":$(json_str "$q_at"),\"reason\":$(json_str "$q_reason")}"
+    fi
+  fi
   for m in "${msgs[@]}"; do err "storage alert: $m"; done
-  json="{\"storage_checked_at\":$(json_str "$(ts)"),\"wal_archive\":{\"failing\":$(json_bool "$([[ $failing == t ]] && echo 1)"),\"failed_count\":${failed:-null},\"last_failed_at\":$(json_str "$last_failed"),\"last_archived_at\":$(json_str "$last_ok"),\"pg_wal_mb\":${wal_mb:-null}},\"disk_free_pct\":${free_pct:-null}"
+  json="{\"storage_checked_at\":$(json_str "$(ts)"),\"wal_archive\":{\"failing\":$(json_bool "$([[ $failing == t ]] && echo 1)"),\"failed_count\":${failed:-null},\"last_failed_at\":$(json_str "$last_failed"),\"last_archived_at\":$(json_str "$last_ok"),\"pg_wal_mb\":${wal_mb:-null}},\"disk_free_pct\":${free_pct:-null},\"dcs_repair\":$dcs_repair"
   if ((${#msgs[@]})); then
     json+=",\"health\":\"failing\",\"error\":$(json_str "$(printf '%s; ' "${msgs[@]}")")}"
   else
