@@ -5,7 +5,7 @@ import type { ConsoleCtx } from '../context.js';
 import type { ConsoleHonoEnv } from '../types.js';
 import { requireStepUp } from '../middleware.js';
 import { audit, body, fail, UUID_RE } from '../lib/http.js';
-import { publicSessionId } from '../lib/session.js';
+import { SESSION_IDLE_MS, publicSessionId } from '../lib/session.js';
 import { clearStepUp, createEnrollment } from '../lib/store.js';
 import { registrationOptions, verifyRegistration } from '../lib/webauthn.js';
 import { displayNameSchema, emailSchema, passkeyNameSchema } from '../lib/validation.js';
@@ -69,7 +69,12 @@ export function accountRoutes(ctx: ConsoleCtx) {
         transports: reg.transports,
         name: input.name,
       })
-      .execute();
+      .execute()
+      .catch((e: unknown) => {
+        // The same authenticator credential registered twice (another admin's or a retry).
+        if ((e as { code?: string }).code === '23505') fail(409, 'passkey_exists');
+        throw e;
+      });
     await audit(ctx, c, 'passkey.add', { name: input.name, credential: reg.credentialId.slice(0, 16) });
     return c.json({ ok: true }, 201);
   });
@@ -122,6 +127,8 @@ export function accountRoutes(ctx: ConsoleCtx) {
       .select(['token_hash', 'created_at', 'expires_at', 'last_seen_at', 'ip', 'user_agent'])
       .where('user_id', '=', c.get('user').id)
       .where('expires_at', '>', ctx.now())
+      // Idle sessions are dead (requireSession refuses them): do not list them as active.
+      .where('last_seen_at', '>', new Date(ctx.now().getTime() - SESSION_IDLE_MS))
       .orderBy('last_seen_at', 'desc')
       .execute();
     return c.json(
@@ -147,7 +154,7 @@ export function accountRoutes(ctx: ConsoleCtx) {
     const target = rows.find((s) => publicSessionId(s.token_hash) === id);
     if (!target) fail(404, 'not_found');
     await ctx.db.deleteFrom('admin_sessions').where('token_hash', '=', target.token_hash).execute();
-    await clearStepUp(ctx.redis, target.token_hash);
+    await clearStepUp(ctx.redis, target.token_hash).catch(() => undefined);
     await audit(ctx, c, 'session.revoke', { session: id });
     return c.json({ ok: true, current: target.token_hash === c.get('tokenHash') });
   });
@@ -159,7 +166,7 @@ export function accountRoutes(ctx: ConsoleCtx) {
       .where('token_hash', '!=', c.get('tokenHash'))
       .returning('token_hash')
       .execute();
-    for (const s of others) await clearStepUp(ctx.redis, s.token_hash);
+    for (const s of others) await clearStepUp(ctx.redis, s.token_hash).catch(() => undefined);
     await audit(ctx, c, 'session.revoke_others', { count: others.length });
     return c.json({ ok: true, revoked: others.length });
   });

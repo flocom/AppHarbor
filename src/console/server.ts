@@ -6,12 +6,13 @@ import { keyRingFrom } from '../lib/crypto.js';
 import { sleep, startDraining } from '../lib/lifecycle.js';
 import { logger } from '../lib/logger.js';
 import { createRedis } from '../lib/redis.js';
-import { buildConsoleApp } from './app.js';
+import { buildConsoleApp, buildUnconfiguredApp } from './app.js';
 import type { ConsoleCtx } from './context.js';
 import { loadConsoleEnv, type ConsoleEnv } from './env.js';
 import { createAccessVerifier, insecureDevVerifier } from './lib/access-jwt.js';
 import { GITHUB_API, GithubClient } from './lib/github.js';
 import { loadStatic } from './static.js';
+import { sweepSessions } from './routes/auth.js';
 
 export function createConsoleContext(env: ConsoleEnv, overrides: Partial<ConsoleCtx> = {}): ConsoleCtx {
   const { db, pool } =
@@ -26,7 +27,10 @@ export function createConsoleContext(env: ConsoleEnv, overrides: Partial<Console
       : createAccessVerifier({
           teamDomain: env.CF_ACCESS_TEAM_DOMAIN!,
           audience: env.CF_ACCESS_AUD!,
-          onError: (reason) => log.debug({ reason }, 'access jwt rejected'),
+          onError: (reason) =>
+            reason.startsWith('jwks')
+              ? log.warn({ reason }, 'cloudflare access keys unavailable (last good keys kept)')
+              : log.debug({ reason }, 'access jwt rejected'),
         }));
   return {
     env,
@@ -46,8 +50,35 @@ export function defaultStaticDir(): string {
   return resolve(dirname(fileURLToPath(import.meta.url)), 'public');
 }
 
+/**
+ * Invalid configuration: keep the container healthy but refuse everything (see
+ * buildUnconfiguredApp), and keep saying why in the logs until the operator fixes `.env`.
+ */
+function serveUnconfigured(reason: string): void {
+  const log = logger.child({ service: 'console' });
+  const port = Number(process.env.CONSOLE_PORT);
+  const message =
+    'console NOT CONFIGURED: every request is refused (503) until .env is fixed and the console restarted';
+  log.error({ reason }, message);
+  setInterval(() => log.error({ reason }, message), 5 * 60_000).unref();
+  const server = serve({
+    fetch: buildUnconfiguredApp().fetch,
+    port: Number.isInteger(port) && port > 0 && port < 65536 ? port : 3100,
+    hostname: '0.0.0.0',
+  });
+  const stop = () => server.close(() => process.exit(0));
+  process.on('SIGTERM', stop);
+  process.on('SIGINT', stop);
+}
+
 async function main(): Promise<void> {
-  const env = loadConsoleEnv();
+  let env: ConsoleEnv;
+  try {
+    env = loadConsoleEnv();
+  } catch (e) {
+    serveUnconfigured((e as Error).message);
+    return;
+  }
   const log = logger.child({ service: 'console' });
   if (env.accessDisabled)
     log.warn(
@@ -65,6 +96,13 @@ async function main(): Promise<void> {
       'console listening',
     ),
   );
+  // Hourly cleanup of dead sessions (never blocks requests; errors only logged).
+  const sweep = () =>
+    void sweepSessions(ctx)
+      .then((n) => n && log.info({ deleted: n }, 'expired console sessions removed'))
+      .catch((e: unknown) => log.warn({ err: (e as Error).message }, 'session cleanup failed'));
+  setTimeout(sweep, 60_000).unref();
+  setInterval(sweep, 3600_000).unref();
   let stopping = false;
   const shutdown = async () => {
     if (stopping) return;

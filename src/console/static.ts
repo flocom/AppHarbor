@@ -48,7 +48,8 @@ export function staticRoutes(bundle: StaticBundle) {
     if (!a) return c.json({ error: 'not_found' }, 404);
     return c.body(new Uint8Array(a.body), 200, {
       'content-type': a.type,
-      'cache-control': 'public, max-age=31536000, immutable',
+      // private: behind Cloudflare Access, never stored by a shared cache.
+      'cache-control': 'private, max-age=31536000, immutable',
     });
   });
 

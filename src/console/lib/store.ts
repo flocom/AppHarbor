@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { Redis } from 'ioredis';
+import { guardRedis } from './redis-guard.js';
 import { STEP_UP_WINDOW_MS } from './session.js';
 
 /**
@@ -22,7 +23,7 @@ export async function saveChallenge(
   email: string,
   challenge: string,
 ) {
-  await redis.set(chalKey(purpose, email), challenge, 'EX', CHALLENGE_TTL_S);
+  await guardRedis(redis, () => redis.set(chalKey(purpose, email), challenge, 'EX', CHALLENGE_TTL_S));
 }
 
 /** Returns the challenge and deletes it (a challenge can be answered once). */
@@ -31,7 +32,7 @@ export async function takeChallenge(
   purpose: ChallengePurpose,
   email: string,
 ): Promise<string | null> {
-  return redis.getdel(chalKey(purpose, email));
+  return guardRedis(redis, () => redis.getdel(chalKey(purpose, email)));
 }
 
 // ---- one-time enrollment codes ----
@@ -59,36 +60,40 @@ export async function createEnrollment(
 ): Promise<string> {
   const code = randomBytes(32).toString('base64url');
   const value: Enrollment = { email, by, createdAt: now.toISOString() };
-  await redis.set(`console:enroll:${hashCode(code)}`, JSON.stringify(value), 'EX', ENROLL_TTL_S);
+  await guardRedis(redis, () =>
+    redis.set(`console:enroll:${hashCode(code)}`, JSON.stringify(value), 'EX', ENROLL_TTL_S),
+  );
   return code;
 }
 
 export async function peekEnrollment(redis: Redis, code: string): Promise<Enrollment | null> {
   if (!isWellFormedCode(code)) return null;
-  const raw = await redis.get(`console:enroll:${hashCode(code)}`);
+  const raw = await guardRedis(redis, () => redis.get(`console:enroll:${hashCode(code)}`));
   return raw ? (JSON.parse(raw) as Enrollment) : null;
 }
 
 /** Atomically consume the code (single use). */
 export async function consumeEnrollment(redis: Redis, code: string): Promise<Enrollment | null> {
   if (!isWellFormedCode(code)) return null;
-  const raw = await redis.getdel(`console:enroll:${hashCode(code)}`);
+  const raw = await guardRedis(redis, () => redis.getdel(`console:enroll:${hashCode(code)}`));
   return raw ? (JSON.parse(raw) as Enrollment) : null;
 }
 
 // ---- step-up ----
 
 export async function markStepUp(redis: Redis, tokenHash: string, now = Date.now()) {
-  await redis.set(`console:stepup:${tokenHash}`, String(now), 'PX', STEP_UP_WINDOW_MS);
+  await guardRedis(redis, () =>
+    redis.set(`console:stepup:${tokenHash}`, String(now), 'PX', STEP_UP_WINDOW_MS),
+  );
 }
 
 export async function stepUpAt(redis: Redis, tokenHash: string): Promise<number | null> {
-  const v = await redis.get(`console:stepup:${tokenHash}`);
+  const v = await guardRedis(redis, () => redis.get(`console:stepup:${tokenHash}`));
   return v ? Number(v) : null;
 }
 
 export async function clearStepUp(redis: Redis, tokenHash: string) {
-  await redis.del(`console:stepup:${tokenHash}`);
+  await guardRedis(redis, () => redis.del(`console:stepup:${tokenHash}`));
 }
 
 // ---- failed attempts / lockout (exponential backoff) ----
@@ -104,19 +109,19 @@ export function lockSeconds(failures: number): number {
 }
 
 export async function isLocked(redis: Redis, id: string): Promise<number> {
-  const ttl = await redis.pttl(`console:lock:${id}`);
+  const ttl = await guardRedis(redis, () => redis.pttl(`console:lock:${id}`));
   return ttl > 0 ? Math.ceil(ttl / 1000) : 0;
 }
 
 export async function recordFailure(redis: Redis, id: string): Promise<number> {
   const key = `console:fail:${id}`;
-  const res = await redis.multi().incr(key).expire(key, FAIL_WINDOW_S).exec();
+  const res = await guardRedis(redis, () => redis.multi().incr(key).expire(key, FAIL_WINDOW_S).exec());
   const n = Number(res?.[0]?.[1] ?? 0);
   const lock = lockSeconds(n);
-  if (lock > 0) await redis.set(`console:lock:${id}`, '1', 'EX', lock);
+  if (lock > 0) await guardRedis(redis, () => redis.set(`console:lock:${id}`, '1', 'EX', lock));
   return n;
 }
 
 export async function clearFailures(redis: Redis, id: string) {
-  await redis.del(`console:fail:${id}`, `console:lock:${id}`);
+  await guardRedis(redis, () => redis.del(`console:fail:${id}`, `console:lock:${id}`));
 }

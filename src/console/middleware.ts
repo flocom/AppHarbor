@@ -17,6 +17,7 @@ import {
   readCookie,
 } from './lib/session.js';
 import { stepUpAt } from './lib/store.js';
+import { guardRedis, RedisUnavailableError } from './lib/redis-guard.js';
 
 type MW = MiddlewareHandler<ConsoleHonoEnv>;
 
@@ -85,10 +86,30 @@ export function securityHeaders(): MW {
   };
 }
 
+/** Per-IP limit on the whole console. Fails OPEN when Redis is unavailable (see below). */
 export function ipRateLimit(ctx: ConsoleCtx): MW {
+  let lastWarn = 0;
   return async (c, next) => {
-    const r = await hitRateLimit(ctx.redis, 'console-ip', c.get('ip'), ctx.env.CONSOLE_RATE_LIMIT_PER_MINUTE);
-    if (!r.allowed) return json(429, 'rate_limited', { 'retry-after': String(r.retryAfter) });
+    let r: Awaited<ReturnType<typeof hitRateLimit>> | null = null;
+    // Defence in depth only (Cloudflare Access already filters who reaches the console): a Redis
+    // outage must not hang or break every page. The login endpoints keep their own, fail-closed
+    // limit, and everything that needs Redis (challenges, step-up) answers 503 on its own.
+    if (ctx.redis.status === 'ready') {
+      try {
+        r = await guardRedis(
+          ctx.redis,
+          () => hitRateLimit(ctx.redis, 'console-ip', c.get('ip'), ctx.env.CONSOLE_RATE_LIMIT_PER_MINUTE),
+          500,
+        );
+      } catch (e) {
+        if (!(e instanceof RedisUnavailableError)) throw e;
+      }
+    }
+    if (!r && Date.now() - lastWarn > 60_000) {
+      lastWarn = Date.now();
+      c.get('log').warn({ redis: ctx.redis.status }, 'redis unavailable: per-IP rate limit skipped');
+    }
+    if (r && !r.allowed) return json(429, 'rate_limited', { 'retry-after': String(r.retryAfter) });
     return next();
   };
 }

@@ -184,6 +184,28 @@ export function updaterView(row: { state: unknown; updated_at: Date } | undefine
   };
 }
 
+/**
+ * Is the host updater paused? The `updater` row says so while the host's own timer run left it
+ * paused, but a console job run afterwards (e.g. a check, which is allowed while paused) publishes
+ * `idle` again although the pause is still in place on the host. The host then refuses the next
+ * update with `{"paused": true}` in the job result: the latest finished non-check update job is
+ * the other source of truth, so the console offers "Update anyway" instead of failing again.
+ */
+export function isUpdaterPaused(
+  updaterRow: { state: unknown; updated_at: Date } | undefined,
+  lastApplyJob: { status: string; result: unknown; finished_at: Date | null } | undefined,
+): boolean {
+  const o = obj(updaterRow?.state);
+  if (typeof o.state === 'string' && o.state.toLowerCase() === 'paused') return true;
+  if (!lastApplyJob || !['done', 'failed'].includes(lastApplyJob.status)) return false;
+  if (obj(lastApplyJob.result).paused !== true) return false;
+  // A later host run (its own timer) republished the updater state: trust that one instead.
+  // The job's own run publishes the row just before finishing the job, hence the margin.
+  if (updaterRow && lastApplyJob.finished_at)
+    return lastApplyJob.finished_at.getTime() >= updaterRow.updated_at.getTime() - 60_000;
+  return true;
+}
+
 /** Keys are normalized: lower case, spaces and hyphens -> underscores. */
 const OUTCOMES: Record<string, ComponentOutcome> = {
   updated: 'updated',

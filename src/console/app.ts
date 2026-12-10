@@ -20,6 +20,7 @@ import { dashboardRoutes } from './routes/dashboard.js';
 import { platformRoutes } from './routes/platform.js';
 import { settingsRoutes } from './routes/settings.js';
 import { staticRoutes, type StaticBundle } from './static.js';
+import { RedisUnavailableError } from './lib/redis-guard.js';
 
 /**
  * Admin console HTTP app. Order matters:
@@ -67,8 +68,31 @@ export function buildConsoleApp(ctx: ConsoleCtx, bundle: StaticBundle) {
   app.notFound((c) => c.json({ error: 'not_found' }, 404));
   app.onError((err, c) => {
     if (err instanceof HTTPException) return err.getResponse();
+    if (err instanceof RedisUnavailableError) {
+      // Login challenges, step-up and live logs live in Redis: say so instead of hanging.
+      c.get('log')?.warn({ err: err.message, path: c.req.path }, 'redis unavailable');
+      return c.json({ error: 'service_unavailable', detail: 'redis' }, 503, { 'retry-after': '5' });
+    }
     c.get('log')?.error({ err: err.message, stack: err.stack }, 'unhandled error');
     return c.json({ error: 'internal_error' }, 500);
   });
+  return app;
+}
+
+/**
+ * Served instead of the console when its configuration is invalid (e.g. CF_ACCESS_AUD not set
+ * yet): /healthz answers 200 so the console never blocks `docker compose up --wait` or the rolling
+ * updates of the rest of the stack, and every other request is refused with 503 (fail closed:
+ * nothing is reachable without a valid Cloudflare Access configuration). The reason is logged by
+ * the server, never sent to the browser.
+ */
+export function buildUnconfiguredApp() {
+  const app = new Hono<ConsoleHonoEnv>();
+  app.use('*', requestContext());
+  app.use('*', securityHeaders());
+  app.get('/healthz', (c) => c.json({ ok: true }));
+  app.all('*', (c) =>
+    c.json({ error: 'console_not_configured' }, 503, { 'retry-after': '60', 'cache-control': 'no-store' }),
+  );
   return app;
 }

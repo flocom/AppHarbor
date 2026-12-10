@@ -9,6 +9,7 @@ import {
   MAX_SESSIONS_PER_USER,
   SESSION_ABSOLUTE_MS,
   SESSION_COOKIE,
+  SESSION_IDLE_MS,
   clearSessionCookie,
   evaluateSession,
   hashToken,
@@ -36,6 +37,7 @@ import {
   verifyRegistration,
 } from '../lib/webauthn.js';
 import { passkeyNameSchema } from '../lib/validation.js';
+import { guardRedis } from '../lib/redis-guard.js';
 
 /** Opaque WebAuthn JSON from @simplewebauthn/browser; validated by the library itself. */
 const credentialJson = z
@@ -62,11 +64,14 @@ export async function passkeysOf(ctx: ConsoleCtx, userId: string) {
 
 async function loginGuard(ctx: ConsoleCtx, c: C): Promise<void> {
   const email = c.get('accessEmail');
-  const rl = await hitRateLimit(
-    ctx.redis,
-    'console-login',
-    `${email}|${c.get('ip')}`,
-    ctx.env.CONSOLE_LOGIN_RATE_LIMIT_PER_MINUTE,
+  // Fail closed: without Redis there is no challenge store either (503 via app.onError).
+  const rl = await guardRedis(ctx.redis, () =>
+    hitRateLimit(
+      ctx.redis,
+      'console-login',
+      `${email}|${c.get('ip')}`,
+      ctx.env.CONSOLE_LOGIN_RATE_LIMIT_PER_MINUTE,
+    ),
   );
   if (!rl.allowed) {
     c.header('retry-after', String(rl.retryAfter));
@@ -84,6 +89,25 @@ async function failed(ctx: ConsoleCtx, c: C, action: string): Promise<never> {
   c.get('log').warn({ action, failures: n }, 'passkey verification failed');
   await audit(ctx, c, `auth.${action}_failed`, { failures: n });
   fail(401, 'verification_failed');
+}
+
+/**
+ * Delete sessions that can no longer be used (absolute lifetime reached or idle too long).
+ * Run periodically by the server so the table never keeps dead rows (it is also bounded per
+ * user by MAX_SESSIONS_PER_USER).
+ */
+export async function sweepSessions(ctx: ConsoleCtx): Promise<number> {
+  const now = ctx.now();
+  const res = await ctx.db
+    .deleteFrom('admin_sessions')
+    .where((eb) =>
+      eb.or([
+        eb('expires_at', '<=', now),
+        eb('last_seen_at', '<=', new Date(now.getTime() - SESSION_IDLE_MS)),
+      ]),
+    )
+    .executeTakeFirst();
+  return Number(res.numDeletedRows);
 }
 
 /** New session: fresh random token (no fixation), old/expired sessions of the user trimmed. */
@@ -126,8 +150,9 @@ export async function createSession(ctx: ConsoleCtx, c: C, userId: string): Prom
       )
       .execute();
   });
-  // The passkey assertion that created the session also counts as a fresh step-up.
-  await markStepUp(ctx.redis, tokenHash, now.getTime());
+  // The passkey assertion that created the session also counts as a fresh step-up (best effort:
+  // without it the first sensitive action simply asks for the passkey again).
+  await markStepUp(ctx.redis, tokenHash, now.getTime()).catch(() => undefined);
   c.header('set-cookie', sessionCookie(token));
   return tokenHash;
 }
@@ -155,7 +180,10 @@ export function authRoutes(ctx: ConsoleCtx) {
       if (s) {
         authenticated = evaluateSession(s, { email: user.email, disabled_at: null }, email, now) === 'ok';
         if (authenticated)
-          stepUpFresh = isStepUpFresh(await stepUpAt(ctx.redis, s.token_hash), now.getTime());
+          stepUpFresh = isStepUpFresh(
+            await stepUpAt(ctx.redis, s.token_hash).catch(() => null),
+            now.getTime(),
+          );
       }
     }
     return c.json({
@@ -233,7 +261,12 @@ export function authRoutes(ctx: ConsoleCtx) {
         name: input.name ?? 'passkey',
         last_used_at: ctx.now(),
       })
-      .execute();
+      .execute()
+      .catch((e: unknown) => {
+        // The same authenticator credential registered twice (another admin's or a retry).
+        if ((e as { code?: string }).code === '23505') fail(409, 'passkey_exists');
+        throw e;
+      });
     await clearFailures(ctx.redis, email);
     await createSession(ctx, c, user.id);
     c.set('user', { id: user.id, email: user.email, display_name: user.display_name });
@@ -252,7 +285,8 @@ export function authRoutes(ctx: ConsoleCtx) {
         .deleteFrom('admin_sessions')
         .where('token_hash', '=', tokenHash)
         .executeTakeFirst();
-      await clearStepUp(ctx.redis, tokenHash);
+      // The session row is gone, so a leftover step-up mark (5 min TTL) is useless: best effort.
+      await clearStepUp(ctx.redis, tokenHash).catch(() => undefined);
       if (Number(del.numDeletedRows) > 0) await audit(ctx, c, 'auth.logout');
     }
     c.header('set-cookie', clearSessionCookie());

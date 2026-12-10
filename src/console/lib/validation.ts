@@ -1,19 +1,29 @@
 import { z } from 'zod';
+import {
+  ENV_KEY_RE,
+  SLUG_RE,
+  appHostname as sharedAppHostname,
+  validateBranch,
+  validateEnvKey,
+  validateEnvValue,
+  validateRepoFullName,
+  validateSlug,
+} from '../../platform/shared/validation.js';
 
 /**
- * Input rules shared by the console API (pure, unit tested). They mirror the CHECK constraints
- * of migrations/0003_platform.sql and the deployer's own rules (src/platform/shared): keep them
- * identical.
+ * Input rules of the console API (pure, unit tested). The rules shared with the deployer come
+ * from src/platform/shared/validation.ts (one source of truth: what the console accepts, the
+ * deployer accepts too); the console adds only stricter, UI-level limits on top. The database
+ * CHECK constraints (migrations/0003_platform.sql) remain the last line of defence.
  */
-export const SLUG_RE = /^[a-z][a-z0-9-]{1,38}[a-z0-9]$/;
-export const ENV_KEY_RE = /^[A-Z_][A-Z0-9_]{0,127}$/;
-export const REPO_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
-/** Git branch names: a conservative subset of git-check-ref-format. */
+export { ENV_KEY_RE, SLUG_RE };
+/** Git branch names: a conservative subset of git-check-ref-format (see also validateBranch). */
 export const BRANCH_RE = /^(?!\/|.*\/$|.*\/\/|.*\.\.|.*@\{|.*\.lock$|.*\.$)[A-Za-z0-9._/-]{1,200}$/;
-/** Commit SHA or ref accepted for "deploy this ref". */
-export const REF_RE = /^(?:[0-9a-f]{7,40}|[A-Za-z0-9._/-]{1,200})$/;
+/** Commit SHA or ref accepted for "deploy this ref" (same charset as the deploy job payload). */
+export const REF_RE = /^(?:[0-9a-f]{7,40}|(?!-)[A-Za-z0-9._/-]{1,200})$/;
 export const EMAIL_MAX = 254;
 
+/** Format only (lookups of existing apps). New slugs go through slugSchema (reserved names...). */
 export function isValidSlug(s: string): boolean {
   return SLUG_RE.test(s);
 }
@@ -23,14 +33,22 @@ export function isValidEnvKey(k: string): boolean {
 }
 
 export function isValidRepo(r: string): boolean {
-  if (!REPO_RE.test(r)) return false;
+  if (!validateRepoFullName(r).ok) return false;
   const [owner, name] = r.split('/') as [string, string];
-  return ![owner, name].some((p) => p === '.' || p === '..' || p.endsWith('.git'));
+  return ![owner, name].some((p) => p.endsWith('.git'));
 }
 
 export function appHostname(slug: string, baseDomain: string): string {
   if (!isValidSlug(slug)) throw new Error('invalid slug');
-  return `${slug}.${baseDomain}`;
+  return sharedAppHostname(slug, baseDomain);
+}
+
+/** zod refinement from a shared validator, keeping its message. */
+function shared<T>(check: (v: T) => { ok: true } | { ok: false; error: string }) {
+  return (v: T, ctx: z.RefinementCtx) => {
+    const r = check(v);
+    if (!r.ok) ctx.addIssue({ code: 'custom', message: r.error });
+  };
 }
 
 /** Relative directory inside the repository: no absolute path, no "..", no backslash. */
@@ -67,12 +85,20 @@ export function slugify(name: string): string {
 
 // ---- zod schemas (API inputs) ----
 
-export const slugSchema = z.string().refine(isValidSlug, 'invalid slug');
-export const envKeySchema = z
+/** New app slugs: format + reserved names + no "--" (shared with the deployer's router). */
+export const slugSchema = z.string().superRefine(shared(validateSlug));
+/** Variable names that may be SET: format + not a platform-reserved name (PORT, APPHARBOR_*...). */
+export const envKeySchema = z.string().superRefine(shared(validateEnvKey));
+/** Variable names that may be DELETED: any well-formed key (cleans up older, reserved entries). */
+export const envKeyFormatSchema = z
   .string()
   .refine(isValidEnvKey, 'invalid key (A-Z, 0-9, _; not starting with a digit)');
 export const repoSchema = z.string().trim().refine(isValidRepo, 'repository must be "owner/name"');
-export const branchSchema = z.string().trim().regex(BRANCH_RE, 'invalid branch name');
+export const branchSchema = z
+  .string()
+  .trim()
+  .regex(BRANCH_RE, 'invalid branch name')
+  .superRefine(shared(validateBranch));
 export const relPathSchema = z
   .string()
   .trim()
@@ -109,13 +135,13 @@ export const envChangeSchema = z.strictObject({
     .array(
       z.strictObject({
         key: envKeySchema,
-        value: z.string().max(32 * 1024),
+        value: z.string().superRefine(shared(validateEnvValue)),
         is_secret: z.boolean(),
       }),
     )
     .max(200)
     .default([]),
-  delete: z.array(envKeySchema).max(200).default([]),
+  delete: z.array(envKeyFormatSchema).max(200).default([]),
 });
 
 export const githubTokenSchema = z

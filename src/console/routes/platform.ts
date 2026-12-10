@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { sql } from 'kysely';
 import { z } from 'zod';
 import type { ConsoleCtx } from '../context.js';
 import type { ConsoleHonoEnv } from '../types.js';
@@ -12,6 +13,7 @@ import {
   UPDATE_COMPONENTS,
   hasUpdate,
   isUpdateComponent,
+  isUpdaterPaused,
   normalizeComponents,
   parseUpdateResult,
   updateRows,
@@ -138,6 +140,19 @@ export function platformRoutes(ctx: ConsoleCtx) {
     };
   };
 
+  /** Latest finished platform_update job that was not a check (see isUpdaterPaused). */
+  async function lastApplyJob() {
+    return ctx.db
+      .selectFrom('platform_jobs')
+      .select(['status', 'result', 'finished_at'])
+      .where('kind', '=', 'platform_update')
+      .where('status', 'in', ['done', 'failed'])
+      .where(sql<boolean>`coalesce(payload->>'check_only', '') <> 'true'`)
+      .orderBy('id', 'desc')
+      .limit(1)
+      .executeTakeFirst();
+  }
+
   async function activeUpdateJob() {
     return ctx.db
       .selectFrom('platform_jobs')
@@ -150,8 +165,9 @@ export function platformRoutes(ctx: ConsoleCtx) {
 
   r.get('/updates', async (c) => {
     const rows = await ctx.db.selectFrom('platform_status').selectAll().execute();
-    const [active, history] = await Promise.all([
+    const [active, lastApply, history] = await Promise.all([
       activeUpdateJob(),
+      lastApplyJob(),
       ctx.db
         .selectFrom('platform_jobs')
         .selectAll()
@@ -161,12 +177,12 @@ export function platformRoutes(ctx: ConsoleCtx) {
         .execute(),
     ]);
     const components = updateRows(rows);
+    const updaterRow = rows.find((x) => x.component === 'updater');
+    const updater = updaterView(updaterRow, ctx.now());
+    if (!updater.busy && isUpdaterPaused(updaterRow, lastApply)) updater.state = 'paused';
     return c.json({
       components,
-      updater: updaterView(
-        rows.find((x) => x.component === 'updater'),
-        ctx.now(),
-      ),
+      updater,
       update_available: components.filter((x) => x.update_available).map((x) => x.component),
       active_job: active ? updateJobView(active) : null,
       history: history.map(updateJobView),
@@ -176,16 +192,22 @@ export function platformRoutes(ctx: ConsoleCtx) {
 
   /** Lightweight poll for the header badge. */
   r.get('/updates/summary', async (c) => {
-    const rows = await ctx.db.selectFrom('platform_status').select(['component', 'state']).execute();
+    const rows = await ctx.db
+      .selectFrom('platform_status')
+      .select(['component', 'state', 'updated_at'])
+      .execute();
     const available = rows
       .filter((x) => x.component !== 'updater' && hasUpdate((x.state ?? {}) as Record<string, unknown>))
       .map((x) => x.component)
       .sort();
-    const updater = rows.find((x) => x.component === 'updater')?.state as { state?: unknown } | undefined;
-    const active = await activeUpdateJob();
+    const updaterRow = rows.find((x) => x.component === 'updater');
+    const updater = updaterRow?.state as { state?: unknown } | undefined;
+    const [active, lastApply] = await Promise.all([activeUpdateJob(), lastApplyJob()]);
+    const raw = typeof updater?.state === 'string' ? updater.state.slice(0, 20) : null;
+    const busy = raw === 'checking' || raw === 'updating' || raw === 'rolling_back';
     return c.json({
       available,
-      updater_state: typeof updater?.state === 'string' ? updater.state.slice(0, 20) : null,
+      updater_state: !busy && isUpdaterPaused(updaterRow, lastApply) ? 'paused' : raw,
       active_job_id: active?.id ?? null,
     });
   });
@@ -214,10 +236,10 @@ export function platformRoutes(ctx: ConsoleCtx) {
     const components = input.all ? [...UPDATE_COMPONENTS] : normalizeComponents(input.components ?? []);
     const updater = await ctx.db
       .selectFrom('platform_status')
-      .select('state')
+      .select(['state', 'updated_at'])
       .where('component', '=', 'updater')
       .executeTakeFirst();
-    const paused = (updater?.state as { state?: unknown } | undefined)?.state === 'paused';
+    const paused = isUpdaterPaused(updater, await lastApplyJob());
     if (paused && !input.override_pause) fail(409, 'updater_paused');
     if (input.override_pause && input.confirm_override !== OVERRIDE_PAUSE_CONFIRM)
       fail(400, 'confirmation_mismatch');

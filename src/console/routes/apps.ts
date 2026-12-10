@@ -10,6 +10,8 @@ import { redactLine } from '../lib/redact.js';
 import { isStepUpFresh } from '../lib/session.js';
 import { appLogsKey, parseAppLogEntry } from '../lib/status.js';
 import { stepUpAt } from '../lib/store.js';
+import { guardRedis } from '../lib/redis-guard.js';
+import { MAX_ENV_VARS } from '../../platform/shared/validation.js';
 import {
   REF_RE,
   appHostname,
@@ -102,6 +104,13 @@ export function appRoutes(ctx: ConsoleCtx) {
     return app;
   }
 
+  /** Same, for state-changing actions: an app being deleted only accepts reads. */
+  async function loadMutableApp(c: C) {
+    const app = await loadApp(c);
+    if (app.status === 'deleting') fail(409, 'app_deleting');
+    return app;
+  }
+
   r.get('/', async (c) => {
     const apps = await ctx.db
       .selectFrom('deployed_apps as a')
@@ -191,7 +200,7 @@ export function appRoutes(ctx: ConsoleCtx) {
   });
 
   r.patch('/:slug', async (c) => {
-    const app = await loadApp(c);
+    const app = await loadMutableApp(c);
     const input = await body(c, updateAppSchema);
     if (!Object.keys(input).length) fail(400, 'invalid_input');
     await ctx.db
@@ -259,14 +268,14 @@ export function appRoutes(ctx: ConsoleCtx) {
   r.get('/:slug/runtime-logs', async (c) => {
     const app = await loadApp(c);
     const limit = Math.min(500, Math.max(1, Number(c.req.query('limit') ?? 500) || 500));
-    const raw = await ctx.redis.lrange(appLogsKey(app.slug), -limit, -1);
+    const raw = await guardRedis(ctx.redis, () => ctx.redis.lrange(appLogsKey(app.slug), -limit, -1));
     return c.json({ lines: raw.map(parseAppLogEntry) });
   });
 
   // ---- actions (enqueue jobs for the deployer) ----
 
   r.post('/:slug/deploy', async (c) => {
-    const app = await loadApp(c);
+    const app = await loadMutableApp(c);
     const input = await body(c, z.object({ ref: z.string().trim().regex(REF_RE).optional() }));
     const payload: Record<string, unknown> = { app_id: app.id, reason: 'manual' };
     if (input.ref) payload.ref = input.ref;
@@ -276,7 +285,7 @@ export function appRoutes(ctx: ConsoleCtx) {
   });
 
   r.post('/:slug/redeploy', async (c) => {
-    const app = await loadApp(c);
+    const app = await loadMutableApp(c);
     const current = app.current_deployment_id
       ? await ctx.db
           .selectFrom('deployments')
@@ -296,7 +305,7 @@ export function appRoutes(ctx: ConsoleCtx) {
   });
 
   r.post('/:slug/rollback', async (c) => {
-    const app = await loadApp(c);
+    const app = await loadMutableApp(c);
     const { deployment_id } = await body(c, z.object({ deployment_id: z.string().regex(UUID_RE) }));
     const dep = await ctx.db
       .selectFrom('deployments')
@@ -313,7 +322,7 @@ export function appRoutes(ctx: ConsoleCtx) {
   });
 
   r.post('/:slug/restart', async (c) => {
-    const app = await loadApp(c);
+    const app = await loadMutableApp(c);
     const job = await enqueueJob(ctx, 'restart_app', { app_id: app.id }, actorOf(c), { dedupeOnApp: true });
     await audit(ctx, c, 'app.restart', { job: job.id }, app.slug);
     return c.json({ job_id: job.id }, 202);
@@ -387,7 +396,7 @@ export function appRoutes(ctx: ConsoleCtx) {
 
   /** Batch save: one transaction, one audit row, one (deduplicated) config deploy. */
   r.put('/:slug/env', async (c) => {
-    const app = await loadApp(c);
+    const app = await loadMutableApp(c);
     const input = await body(c, envChangeSchema);
     const keys = [...input.set.map((s) => s.key), ...input.delete];
     if (!keys.length) fail(400, 'invalid_input');
@@ -403,6 +412,10 @@ export function appRoutes(ctx: ConsoleCtx) {
       input.delete.some((k) => secretNow.get(k) === true);
     if (touchesSecret && !(await stepUpFresh(ctx, c))) fail(403, 'step_up_required');
     if (input.delete.some((k) => !secretNow.has(k))) fail(404, 'not_found');
+    const after = new Set(secretNow.keys());
+    for (const s of input.set) after.add(s.key);
+    for (const k of input.delete) after.delete(k);
+    if (after.size > MAX_ENV_VARS) fail(409, 'too_many_env_vars', { max: MAX_ENV_VARS });
     const now = ctx.now();
     await ctx.db.transaction().execute(async (trx) => {
       for (const s of input.set) {

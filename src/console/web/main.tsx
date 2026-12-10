@@ -1,7 +1,7 @@
 import './styles.css';
 import { render } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
-import { ApiError, get, post, setLoggedOutHandler } from './api';
+import { ApiError, get, post, setAccessExpiredHandler, setLoggedOutHandler } from './api';
 import { Link, Loading, Toasts, navigate, usePath } from './ui';
 import { DeniedPage, EnrollPage, LoginPage } from './pages/auth';
 import { DashboardPage } from './pages/dashboard';
@@ -24,7 +24,8 @@ export interface Status {
 type Gate =
   | { kind: 'loading' }
   | { kind: 'denied'; email?: string }
-  | { kind: 'error' }
+  | { kind: 'error'; code?: string }
+  | { kind: 'expired' }
   | { kind: 'ok'; status: Status };
 
 // ---------- theme (light / dark / system) ----------
@@ -203,22 +204,46 @@ function App() {
     } catch (e) {
       if (e instanceof ApiError && e.status === 403)
         setGate({ kind: 'denied', email: e.data.email as string | undefined });
-      else setGate({ kind: 'error' });
+      else if (e instanceof ApiError && (e.code === 'access_expired' || e.code === 'unauthorized'))
+        setGate({ kind: 'expired' });
+      else setGate({ kind: 'error', code: e instanceof ApiError ? e.code : undefined });
     }
   };
   useEffect(() => {
     void refresh();
     setLoggedOutHandler(() => void refresh());
+    setAccessExpiredHandler(() => setGate({ kind: 'expired' }));
   }, []);
 
   if (gate.kind === 'loading') return <Loading />;
   if (gate.kind === 'denied') return <DeniedPage email={gate.email} />;
+  if (gate.kind === 'expired')
+    return (
+      <div class="center-page">
+        <div class="card auth-card">
+          <h1>Session expired</h1>
+          <p>Your Cloudflare Access session has expired. Reload the page to sign in again.</p>
+          <button type="button" class="btn btn-primary" onClick={() => location.reload()}>
+            Reload
+          </button>
+        </div>
+      </div>
+    );
   if (gate.kind === 'error')
     return (
       <div class="center-page">
         <div class="card auth-card">
           <h1>Console unavailable</h1>
-          <p>The console could not be reached. Reload the page in a moment.</p>
+          <p>
+            {gate.code === 'console_not_configured'
+              ? 'The console is not configured yet: check CF_ACCESS_AUD / CF_ACCESS_TEAM_DOMAIN in .env and the console logs.'
+              : gate.code === 'service_unavailable'
+                ? 'A platform service (Redis) is unavailable. Try again in a moment.'
+                : 'The console could not be reached. Reload the page in a moment.'}
+          </p>
+          <button type="button" class="btn" onClick={() => location.reload()}>
+            Reload
+          </button>
         </div>
       </div>
     );
