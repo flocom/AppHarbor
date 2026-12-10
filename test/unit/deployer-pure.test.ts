@@ -97,6 +97,19 @@ describe('redaction', () => {
     expect(line).toContain(REDACTED);
     expect(r.redact('ab cd')).toBe('ab cd'); // too short to redact
   });
+  it('redacts secrets inside larger base64 blobs and JSON-escaped strings', () => {
+    const secret = 'pa"ss\\word-0123456789';
+    const r = new Redactor([secret]);
+    // HTTP Basic auth: the secret is base64-encoded after "user:" (any byte alignment).
+    for (const user of ['u', 'us', 'usr'])
+      for (const tail of ['', 'x', 'xy']) {
+        const blob = Buffer.from(`${user}:${secret}${tail}`).toString('base64');
+        const out = r.redact(`Authorization: Basic ${blob}`);
+        expect(out, `${user}/${tail}`).toContain(REDACTED);
+        expect(out).not.toContain(blob);
+      }
+    expect(r.redact(JSON.stringify({ password: secret }))).not.toContain('word-0123456789');
+  });
   it('cleans control characters and truncates', () => {
     expect(cleanLogLine('\x1b[31mred\x1b[0m\x07')).toBe('red');
     expect(cleanLogLine('x'.repeat(10), 4)).toBe('xxxx…');

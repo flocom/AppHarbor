@@ -32,9 +32,22 @@ export class Redactor {
     const forms = new Set<string>([secret]);
     const enc = encodeURIComponent(secret);
     if (enc !== secret) forms.add(enc);
+    const json = JSON.stringify(secret).slice(1, -1);
+    if (json !== secret) forms.add(json);
     if (secret.length >= 8) {
-      forms.add(Buffer.from(secret).toString('base64').replace(/=+$/, ''));
-      forms.add(Buffer.from(secret).toString('base64url'));
+      const raw = Buffer.from(secret);
+      forms.add(raw.toString('base64').replace(/=+$/, ''));
+      forms.add(raw.toString('base64url'));
+      // Inside a larger blob ("user:<secret>" of HTTP Basic auth, a base64 env dump) the secret
+      // starts at any of 3 byte offsets: keep only the characters that depend on the secret alone.
+      for (let k = 0; k < 3; k++) {
+        const b64 = Buffer.concat([Buffer.alloc(k), raw]).toString('base64');
+        const core = b64.slice(k ? 4 : 0, 4 * Math.floor((k + raw.length) / 3));
+        if (core.length >= 8) {
+          forms.add(core);
+          forms.add(core.replace(/\+/g, '-').replace(/\//g, '_'));
+        }
+      }
     }
     for (const f of forms) if (f.length >= MIN_SECRET_LENGTH) this.secrets.add(f);
     this.re = null;
