@@ -1019,6 +1019,45 @@ platform_run() {
     config_reset
     check_component "$comp" >/dev/null 2>&1 && publish_component "$comp"
   done
+  if [[ $check_only != 1 && ${DRY_RUN:-0} != 1 && " $* " == *' haproxy '* ]]; then
+    haproxy_cfg_sync || result_add haproxy failed "haproxy.cfg changed but was not applied (see the updater log); the running configuration is kept"
+  fi
+}
+
+# haproxy.cfg is bind-mounted as a directory (docker/haproxy): a `git pull` changes the file the
+# running instances see, but HAProxy keeps the configuration it loaded at start, and a platform
+# update recreates HAProxy only when its IMAGE changes. A changed file is applied here: checked
+# inside every instance first (`haproxy -c`: a refused file keeps the running configuration), then
+# a hitless reload (SIGUSR2 to the master process: the listening sockets pass to the new workers,
+# established sessions finish on the old ones), one instance at a time. No state yet (first run
+# after an upgrade) counts as changed: one extra reload is harmless.
+haproxy_cfg_sync() {
+  local cfg=$REPO_DIR/docker/haproxy/haproxy.cfg state=$STATE_DIR/haproxy-cfg.sha256 sha svc svcs=()
+  sha=$(file_sha "$cfg")
+  [[ $sha != none ]] || return 0
+  [[ -f $state && $(cat "$state") == "$sha" ]] && return 0
+  for svc in ${COMP_SERVICES[haproxy]}; do [[ -n $(container_of "$svc") ]] && svcs+=("$svc"); done
+  ((${#svcs[@]})) || return 0
+  for svc in "${svcs[@]}"; do
+    if ! dc exec -T "$svc" haproxy -c -q -f /usr/local/etc/haproxy/haproxy.cfg </dev/null >/dev/null 2>&1; then
+      err "haproxy.cfg changed but $svc refuses it (haproxy -c): the running configuration is kept"
+      return 1
+    fi
+  done
+  for svc in "${svcs[@]}"; do
+    set_step "haproxy: reloading $svc (haproxy.cfg changed)"
+    dc kill -s USR2 "$svc" >/dev/null 2>&1 || {
+      err "haproxy: the reload of $svc failed"
+      return 1
+    }
+    sleep 2
+    wait_healthy "$svc" 60 >/dev/null || {
+      err "$svc is not healthy after the reload: docker compose logs $svc"
+      return 1
+    }
+  done
+  printf '%s\n' "$sha" >"$state"
+  log "haproxy.cfg changed: ${svcs[*]} reloaded (hitless)"
 }
 
 # ---------------------------------------------------------------------------------------------

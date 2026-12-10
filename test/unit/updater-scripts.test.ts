@@ -245,3 +245,87 @@ redis_wait_sync redis-2 redis-1 2`,
     expect(wait(0, 0, 'down').code).toBe(1);
   });
 });
+
+describe('platform_run applies a changed haproxy.cfg (hitless reload)', () => {
+  // haproxy.cfg is bind-mounted (directory mount): a `git pull` changes the file the running
+  // instances see, but HAProxy keeps the configuration it loaded at start. With an up-to-date
+  // image nothing recreates it, so the change must be applied by a reload (SIGUSR2).
+  const run = (opts: { state?: 'same' | 'other' | 'none'; valid?: boolean; checkOnly?: boolean } = {}) => {
+    const dir = mkdtempSync(join(tmpdir(), 'updater-haproxy-'));
+    dirs.push(dir);
+    execFileSync('mkdir', ['-p', join(dir, 'repo/docker/haproxy'), join(dir, 'state')]);
+    const cfg = join(dir, 'repo/docker/haproxy/haproxy.cfg');
+    writeFileSync(cfg, 'global\n\tmaster-worker\n# new\n');
+    const sha = execFileSync('sha256sum', [cfg], { encoding: 'utf8' }).split(' ')[0]!;
+    const state = join(dir, 'state/haproxy-cfg.sha256');
+    if (opts.state === 'same') writeFileSync(state, `${sha}\n`);
+    if (opts.state === 'other') writeFileSync(state, 'f00\n');
+    const calls = join(dir, 'calls');
+    writeFileSync(calls, '');
+    const r = bash(
+      `${LOGGING}
+sleep() { :; }
+declare -A COMP_SERVICES=([haproxy]='haproxy-1 haproxy-2') CHK_AVAIL=() CHK_CUR_VER=() CHK_NOTE=()
+REPO_DIR=${join(dir, 'repo')} STATE_DIR=${join(dir, 'state')} DRY_RUN=0 FORCE=0
+CALLS=${calls}
+ensure_db_roles() { :; }
+publish_component() { :; }
+set_step() { :; }
+config_reset() { :; }
+check_component() { CHK_AVAIL[$1]=0; CHK_CUR_VER[$1]=3.2.9; CHK_NOTE[$1]=; }
+container_of() { echo "id-$1"; }
+result_add() { echo "RESULT $*" >>"$CALLS"; }
+wait_healthy() { echo "healthy? $1" >>"$CALLS"; }
+dc() {
+  echo "dc $*" >>"$CALLS"
+  if [[ $1 == exec && $VALID == 0 ]]; then return 1; fi
+  return 0
+}
+${fn(AUTO_UPDATE, 'file_sha')}
+${PLATFORM.includes('haproxy_cfg_sync() {') ? fn(PLATFORM, 'haproxy_cfg_sync') : ''}
+${fn(PLATFORM, 'platform_run')}
+platform_run ${opts.checkOnly ? 1 : 0} haproxy`,
+      { VALID: opts.valid === false ? '0' : '1' },
+    );
+    const lines = readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean);
+    const saved = spawnSync('cat', [state], { encoding: 'utf8' }).stdout.trim() || null;
+    return { ...r, lines, sha, saved };
+  };
+  const reloads = (lines: string[]) => lines.filter((l) => l.startsWith('dc kill -s USR2'));
+
+  it('reloads both instances, one at a time, after checking the new file in each', () => {
+    const r = run({ state: 'other' });
+    expect(r.code).toBe(0);
+    expect(r.lines.filter((l) => l.startsWith('dc exec -T haproxy-'))).toHaveLength(2);
+    expect(reloads(r.lines)).toEqual(['dc kill -s USR2 haproxy-1', 'dc kill -s USR2 haproxy-2']);
+    // the second instance is reloaded only once the first one is healthy again
+    const i1 = r.lines.indexOf('dc kill -s USR2 haproxy-1');
+    expect(r.lines.indexOf('healthy? haproxy-1')).toBeGreaterThan(i1);
+    expect(r.lines.indexOf('healthy? haproxy-1')).toBeLessThan(r.lines.indexOf('dc kill -s USR2 haproxy-2'));
+    expect(r.saved).toBe(r.sha);
+  });
+
+  it('reloads once when no state exists yet (first run after the upgrade that ships the file)', () => {
+    const r = run({ state: 'none' });
+    expect(reloads(r.lines)).toHaveLength(2);
+    expect(r.saved).toBe(r.sha);
+  });
+
+  it('does nothing when the file is the one already applied', () => {
+    const r = run({ state: 'same' });
+    expect(r.code).toBe(0);
+    expect(r.lines.filter((l) => l.startsWith('dc '))).toEqual([]);
+  });
+
+  it('keeps the running configuration when the new file is refused (haproxy -c)', () => {
+    const r = run({ state: 'other', valid: false });
+    expect(reloads(r.lines)).toEqual([]);
+    expect(r.lines.some((l) => l.startsWith('RESULT haproxy failed'))).toBe(true);
+    expect(r.saved).toBe('f00');
+  });
+
+  it('never reloads in check-only mode', () => {
+    const r = run({ state: 'other', checkOnly: true });
+    expect(reloads(r.lines)).toEqual([]);
+  });
+});
