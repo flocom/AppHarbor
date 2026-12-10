@@ -40,6 +40,12 @@
 	servers {
 		protocols h1
 		trusted_proxies static private_ranges
+		# Request headers must arrive promptly (slowloris through the tunnel); no body / write
+		# timeout so long uploads, streaming responses and websockets keep working.
+		timeouts {
+			read_header 30s
+			idle 5m
+		}
 	}
 	log {
 		output stderr
