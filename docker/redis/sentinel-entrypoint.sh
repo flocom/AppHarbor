@@ -1,5 +1,5 @@
 #!/bin/sh
-# Entrypoint of sentinel-1/2/3 (POSIX sh, redis:7-alpine, uid 999, no capabilities, read-only
+# Entrypoint of sentinel-1/2/3 (POSIX sh, redis:7-bookworm, uid 999, no capabilities, read-only
 # root filesystem). Sentinels decide Redis failovers (quorum 2 of 3) and reconfigure the nodes;
 # clients do NOT talk to them (they use the HAProxy name `redis`).
 #

@@ -6,11 +6,11 @@
 # Components (console names) and the services they cover:
 #   etcd        etcd                                 ETCD_IMAGE         new patch releases (tags)
 #   haproxy     haproxy-1 haproxy-2                  HAPROXY_IMAGE      floating tag 3.2-alpine
-#   redis       redis-1 redis-2 sentinel-1..3        REDIS_IMAGE        floating tag 7-alpine
+#   redis       redis-1 redis-2 sentinel-1..3        REDIS_IMAGE        floating tag 7-bookworm
 #   postgres    pg-1 pg-2                            PG_BASE_IMAGE      floating tag 16-bookworm
 #   proxy       proxy proxy-2 (Caddy)                CADDY_IMAGE        floating tag 2-alpine
 #   cloudflared cloudflared-1 cloudflared-2          CLOUDFLARED_IMAGE  newest release (tags)
-# A floating tag never crosses a major version (16-bookworm stays on PostgreSQL 16, 7-alpine on
+# A floating tag never crosses a major version (16-bookworm stays on PostgreSQL 16, 7-bookworm on
 # Redis 7, ...); the tag-based ones only accept releases of the same major (etcd: same minor).
 # A PostgreSQL MAJOR upgrade is never automatic (scripts/pg-major-upgrade.sh).
 #
@@ -291,7 +291,11 @@ check_component() {
   case ${COMP_TRACK[$comp]} in
     float)
       new_tag=$tag
-      new_digest=$(remote_digest "$repo:$tag") || {
+      # Redis moved from the musl (-alpine) to the glibc (-bookworm) image of the same tag (see
+      # docker-compose.yml: Sentinel never failed over a master whose container stayed down):
+      # an existing -alpine pin is rolled onto the -bookworm image like any other update.
+      if [[ $comp == redis && $tag == *-alpine ]]; then new_tag=${tag%-alpine}-bookworm; fi
+      new_digest=$(remote_digest "$repo:$new_tag") || {
         CHK_NOTE[$comp]="registry unreachable"
         return 1
       }

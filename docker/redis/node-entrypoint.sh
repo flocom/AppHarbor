@@ -1,5 +1,5 @@
 #!/bin/sh
-# Entrypoint of the redis-1 / redis-2 containers (POSIX sh, redis:7-alpine, runs as uid 999 with
+# Entrypoint of the redis-1 / redis-2 containers (POSIX sh, redis:7-bookworm, runs as uid 999 with
 # no capabilities and a read-only root filesystem).
 #
 # Role at start-up (the generated config lives on tmpfs, so a restart never trusts stale state):

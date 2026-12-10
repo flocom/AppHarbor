@@ -143,9 +143,14 @@ x-patroni: &patroni
 
 # ---------------------------------------------------------------------------------------------
 # Redis nodes (master + replica, AOF) and Sentinels. Generated configs live on tmpfs.
+# Debian (glibc) image on purpose, not -alpine: while a node's container is stopped Docker's DNS
+# answers SERVFAIL for its name, which musl retries for the whole resolver timeout (4 s here).
+# Sentinel resolves that name in its timer, so every lookup stalls it past 2 s and it re-enters
+# TILT mode forever: a master that stays down (crash loop, stopped, OOM back-off) was NEVER failed
+# over. glibc fails the lookup at once and Sentinel promotes the replica within seconds.
 # ---------------------------------------------------------------------------------------------
 x-redis-node: &redis-node
-  image: ${REDIS_IMAGE:-redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe}
+  image: ${REDIS_IMAGE:-redis:7-bookworm@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738}
   user: '999:1000'
   entrypoint: ['sh', '/docker/redis/node-entrypoint.sh']
   environment: &redis-node-env
@@ -181,7 +186,7 @@ x-redis-node: &redis-node
         memory: 32M
 
 x-sentinel: &sentinel
-  image: ${REDIS_IMAGE:-redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe}
+  image: ${REDIS_IMAGE:-redis:7-bookworm@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738}
   user: '999:1000'
   entrypoint: ['sh', '/docker/redis/sentinel-entrypoint.sh']
   environment: &sentinel-env
