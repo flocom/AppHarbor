@@ -7,7 +7,7 @@ import { logger } from './lib/logger.js';
 import { closeContext, createContext, mirrorApps } from './bootstrap.js';
 import { buildHttpApp } from './http/app.js';
 import { migrate } from './db/migrate.js';
-import { sleep, startDraining } from './lib/lifecycle.js';
+import { sleep, startDraining, workerRestartDelay } from './lib/lifecycle.js';
 
 const MIGRATIONS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'migrations');
 
@@ -41,10 +41,15 @@ async function primary(): Promise<void> {
   const n = workerCount();
   if (n === 1) return serveHttp();
   for (let i = 0; i < n; i++) cluster.fork();
+  const deaths: number[] = [];
   cluster.on('exit', (w, code, signal) => {
     if (shuttingDown) return;
-    logger.error({ pid: w.process.pid, code, signal }, 'http worker died; restarting');
-    setTimeout(() => cluster.fork(), 1000);
+    deaths.push(Date.now());
+    const delay = workerRestartDelay(deaths);
+    logger.error({ pid: w.process.pid, code, signal, restart_in_ms: delay }, 'http worker died; restarting');
+    setTimeout(() => {
+      if (!shuttingDown) cluster.fork();
+    }, delay);
   });
   let shuttingDown = false;
   const stop = () => {
