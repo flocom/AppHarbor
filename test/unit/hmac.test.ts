@@ -56,6 +56,12 @@ describe('app proxy signature', () => {
     bad.delete('signature');
     expect(verifyProxySignature(bad, 's3cret')).toBe(false);
   });
+  it('refuses a value that embeds another signed parameter (re-split forgery)', () => {
+    // "a=1shop=evil..." concatenates to the same message as {a: '1', shop: 'evil...'}.
+    const forged = new URLSearchParams({ a: '1shop=evil.myshopify.com', timestamp: '1' });
+    forged.set('signature', signProxy(forged, 's3cret'));
+    expect(verifyProxySignature(forged, 's3cret')).toBe(false);
+  });
 });
 
 describe('launch HMAC', () => {

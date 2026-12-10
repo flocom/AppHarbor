@@ -83,6 +83,8 @@ export function deploymentView<T extends DeploymentRow>(d: T) {
   };
 }
 
+const CODE_SOURCE_FIELDS = ['branch', 'root_dir', 'build_mode', 'dockerfile_path'] as const;
+
 async function stepUpFresh(ctx: ConsoleCtx, c: C): Promise<boolean> {
   return isStepUpFresh(await stepUpAt(ctx.redis, c.get('tokenHash')), ctx.now().getTime());
 }
@@ -204,6 +206,13 @@ export function appRoutes(ctx: ConsoleCtx) {
     const app = await loadMutableApp(c);
     const input = await body(c, updateAppSchema);
     if (!Object.keys(input).length) fail(400, 'invalid_input');
+    // Changing which code is built (branch, directory, build recipe) decides what code receives the
+    // app's secret env vars: with a stolen session cookie alone that would leak them, so it needs a
+    // fresh passkey step-up like any other secret operation.
+    const changesCode = CODE_SOURCE_FIELDS.some(
+      (k) => input[k] !== undefined && input[k] !== (app as Record<string, unknown>)[k],
+    );
+    if (changesCode && !(await stepUpFresh(ctx, c))) fail(403, 'step_up_required');
     await ctx.db
       .updateTable('deployed_apps')
       .set({ ...input, updated_at: ctx.now() })

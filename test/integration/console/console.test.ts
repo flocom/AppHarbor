@@ -277,6 +277,9 @@ describe('apps, jobs, env vars, step-up and audit', () => {
     expect(
       (await admin.post('/api/admins/invite', { email: 'b@example.com', display_name: 'B' })).status,
     ).toBe(403);
+    // Changing which code is built decides what receives the secrets: step-up required.
+    expect((await admin.call('PATCH', '/api/apps/shop-app', { branch: 'evil' })).status).toBe(403);
+    expect((await admin.call('PATCH', '/api/apps/shop-app', { name: 'Shop App 2' })).status).toBe(200);
     // Non-secret edits do not need step-up.
     const plain = await admin.put('/api/apps/shop-app/env', {
       set: [{ key: 'LOG_LEVEL', value: 'info', is_secret: false }],
@@ -291,6 +294,7 @@ describe('apps, jobs, env vars, step-up and audit', () => {
 
     const reveal = await admin.post('/api/apps/shop-app/env/API_SECRET/reveal');
     expect(reveal.json).toEqual({ key: 'API_SECRET', value: SECRET_VALUE });
+    expect((await admin.call('PATCH', '/api/apps/shop-app', { branch: 'release' })).status).toBe(200);
   });
 
   it('validates and stores the GitHub token without ever returning it', async () => {

@@ -49,9 +49,18 @@ export function signProxy(params: URLSearchParams, secret: string): string {
   return createHmac('sha256', secret).update(proxySignatureMessage(params)).digest('hex');
 }
 
+const PROXY_RESERVED_IN_VALUE = /(?:shop|timestamp|logged_in_customer_id|path_prefix|signature)=/;
+
 export function verifyProxySignature(params: URLSearchParams, secret: string): boolean {
   const sig = params.get('signature');
   if (!sig || !/^[0-9a-f]{64}$/i.test(sig)) return false;
+  // Shopify concatenates "k=v" pairs WITHOUT separators, so a value embedding another signed
+  // parameter ("x=1shop=evil.myshopify.com") could be re-split into a forged parameter set.
+  // Legitimate requests never carry these names inside a value: refuse them.
+  for (const [k, v] of params) {
+    if (k === 'signature') continue;
+    if (PROXY_RESERVED_IN_VALUE.test(v)) return false;
+  }
   return safeEqual(signProxy(params, secret), sig.toLowerCase());
 }
 
