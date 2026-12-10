@@ -54,7 +54,10 @@ up() {
   return 1
 }
 
-up budget postgres redis app-host-blue proxy fake-github docker-guard deployer
+# The HA data layer (Patroni + etcd, Redis + Sentinel, both HAProxy) and both proxies: the
+# deployer provisions ACL users on every Redis node and reloads every proxy.
+up budget etcd pg-1 pg-2 redis-1 redis-2 sentinel-1 sentinel-2 sentinel-3 haproxy-1 haproxy-2 \
+  app-host-blue proxy proxy-2 fake-github docker-guard deployer
 echo "waiting for the deployer heartbeat..."
 for _ in $(seq 1 60); do
   if dc exec -T deployer test -f /tmp/deployer-heartbeat 2>/dev/null; then break; fi
