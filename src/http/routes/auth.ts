@@ -37,16 +37,22 @@ export function authRoutes(ctx: Ctx) {
             const t = await exchangeToken(ctx, app, shop, c.get('idToken'));
             await saveInstall(ctx, slug, shop, t, row?.shop_gid ?? null);
             exchanged = true;
-            const sub = await refreshSubscription(ctx, app, shop, t.access_token);
-            await withTimeout(
-              ctx.redis.set(`subchk:${slug}:${shop}`, '1', 'EX', SUBSCRIPTION_REFRESH_TTL_S),
-              REQUEST_REDIS_TIMEOUT_MS,
-            ).catch(() => undefined);
-            if (sub.appHandle && sub.appHandle !== app.config.app_handle) {
-              log.warn(
-                { configured: app.config.app_handle, actual: sub.appHandle },
-                'app_handle in config differs from Shopify app handle',
-              );
+            // The install is saved: an Admin API hiccup while reading the plan must not fail
+            // the merchant's page load (the plan is refreshed on a later load / by the worker).
+            try {
+              const sub = await refreshSubscription(ctx, app, shop, t.access_token);
+              await withTimeout(
+                ctx.redis.set(`subchk:${slug}:${shop}`, '1', 'EX', SUBSCRIPTION_REFRESH_TTL_S),
+                REQUEST_REDIS_TIMEOUT_MS,
+              ).catch(() => undefined);
+              if (sub.appHandle && sub.appHandle !== app.config.app_handle) {
+                log.warn(
+                  { configured: app.config.app_handle, actual: sub.appHandle },
+                  'app_handle in config differs from Shopify app handle',
+                );
+              }
+            } catch (e) {
+              log.warn({ err: (e as Error).message }, 'subscription refresh after install failed');
             }
           } catch (e) {
             if (e instanceof ShopifyHttpError && e.status === 400) {

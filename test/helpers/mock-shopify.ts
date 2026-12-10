@@ -14,6 +14,8 @@ export interface MockState {
   tokenCounter: number;
   rejectExchange: boolean;
   accessTtl: number;
+  /** When set, every Admin GraphQL call answers this HTTP status. */
+  graphqlStatus?: number;
 }
 
 export async function startMockShopify(): Promise<{
@@ -59,6 +61,7 @@ export async function startMockShopify(): Promise<{
         });
       }
       if (/^\/admin\/api\/\d{4}-\d{2}\/graphql\.json$/.test(path)) {
+        if (state.graphqlStatus) return json(state.graphqlStatus, { errors: 'mock failure' });
         if (!token?.startsWith('shpat_')) return json(401, { errors: 'Invalid API key or access token' });
         const { query, variables } = JSON.parse(body) as { query: string; variables: Record<string, any> };
         if (query.includes('currentAppInstallation')) {
