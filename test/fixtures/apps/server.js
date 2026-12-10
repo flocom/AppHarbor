@@ -67,6 +67,9 @@ function redisSet(key) {
       resolve('timeout');
     });
     s.on('error', (e) => resolve(e.code || 'error'));
+    // Closed by the server before the reply (HAProxy shuts the sessions of a node it marks down):
+    // answer at once instead of hanging the HTTP request (the idle timeout ends with the socket).
+    s.on('close', () => resolve('closed'));
     s.on('connect', () =>
       s.write(
         cmd('AUTH', decodeURIComponent(u.username), decodeURIComponent(u.password)) + cmd('SET', key, 'v'),
