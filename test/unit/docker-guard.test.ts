@@ -60,7 +60,7 @@ const goodCreate = () => ({
     RestartPolicy: { Name: 'unless-stopped', MaximumRetryCount: 0 },
     NetworkMode: 'appnet-shop',
     Init: true,
-    LogConfig: { Type: 'json-file', Config: {} },
+    LogConfig: { Type: 'json-file', Config: { 'max-size': '10m', 'max-file': '3' } },
   },
   NetworkingConfig: { EndpointsConfig: { 'appnet-shop': {} } },
 });
@@ -105,6 +105,54 @@ describe('docker-guard policy', () => {
     ['tty', (b: Body) => (b.Tty = true)],
   ])('denies %s', async (_n, mut) => {
     expect((await create(mut)).allow).toBe(false);
+  });
+
+  // dockerd decodes bodies with Go's encoding/json: keys match struct fields case-insensitively
+  // and the LAST occurrence wins, so {"User":"1000:1000","user":""} runs as the image's user.
+  // Verified against dockerd 29: an "empty" case variant silently overrides the validated value.
+  it.each([
+    ['user override (root)', (b: Body) => (b.user = '')],
+    ['memory override', (b: Body) => (b.HostConfig.memory = 0)],
+    ['memory swap override', (b: Body) => (b.HostConfig.memorySwap = 0)],
+    ['cap drop override', (b: Body) => (b.HostConfig.capDrop = [])],
+    ['security opt override', (b: Body) => (b.HostConfig.securityopt = [])],
+    ['network mode override', (b: Body) => (b.HostConfig.NETWORKMODE = '')],
+    ['cgroup parent override', (b: Body) => (b.HostConfig.cgroupParent = '')],
+    ['pids override', (b: Body) => (b.HostConfig.pidsLimit = 0)],
+    ['read-only override', (b: Body) => (b.HostConfig.readonlyRootfs = false)],
+    ['host config override', (b: Body) => (b.hostConfig = {})],
+    ['networking override', (b: Body) => (b.networkingConfig = null)],
+    ['unicode fold (long s)', (b: Body) => (b.HostConfig['\u017fecurityOpt'] = [])],
+    ['log driver via case variant', (b: Body) => (b.HostConfig.LogConfig.type = 'syslog')],
+    ['log driver options', (b: Body) => (b.HostConfig.LogConfig.Config = { 'syslog-address': 'tcp://x:1' })],
+    ['restart policy extra key', (b: Body) => (b.HostConfig.RestartPolicy.name = 'always')],
+    [
+      'ulimit extra key',
+      (b: Body) => (b.HostConfig.Ulimits = [{ Name: 'nofile', Soft: 1, Hard: 1, name: 'x' }]),
+    ],
+    ['swap left to the daemon default', (b: Body) => delete b.HostConfig.MemorySwap],
+    ['no log rotation', (b: Body) => (b.HostConfig.LogConfig = { Type: 'json-file', Config: {} })],
+  ])('denies the case-variant / nested bypass: %s', async (_n, mut) => {
+    expect((await create(mut)).allow).toBe(false);
+  });
+
+  it('denies case-variant overrides in network bodies', async () => {
+    const base = (): Body => ({
+      Name: 'appnet-shop',
+      Driver: 'bridge',
+      IPAM: { Driver: 'default', Config: [{ Subnet: '10.213.0.0/26' }] },
+      Labels: { 'appharbor.app': 'shop' },
+    });
+    const ipam = base();
+    ipam.ipam = {}; // daemon would allocate outside APPS_NETWORK_POOL (host firewall bypass)
+    expect((await req('POST', '/networks/create', '', ipam)).allow).toBe(false);
+    const sub = base();
+    sub.IPAM.Config[0].subnet = '';
+    expect((await req('POST', '/networks/create', '', sub)).allow).toBe(false);
+    expect(
+      (await req('POST', '/networks/appnet-shop/connect', '', { Container: 'proxy', container: 'other' }))
+        .allow,
+    ).toBe(false);
   });
 
   it('denies unexpected container names and query parameters', async () => {

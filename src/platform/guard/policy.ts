@@ -71,11 +71,27 @@ const isEmpty = (v: unknown) =>
   (Array.isArray(v) && v.length === 0) ||
   (typeof v === 'object' && v !== null && !Array.isArray(v) && Object.keys(v).length === 0);
 
+/**
+ * Keys of a JSON object decoded by dockerd into a Go struct. Go's encoding/json matches keys to
+ * fields CASE-INSENSITIVELY (with Unicode folds such as U+017F -> "S") and the LAST occurrence
+ * wins, while JSON.parse keeps "User" and "user" as two keys. So a key that is not exactly an
+ * allowed field is refused when it is a case variant of one (even with an "empty" value:
+ * {"User":"1000:1000","user":""} would run as the image's user), when it is not plain ASCII, or
+ * when it carries a value. Unknown keys with empty values stay tolerated (zero-valued defaults).
+ */
 function onlyKeys(obj: Record<string, unknown>, allowed: Set<string>, where: string): string | null {
-  for (const [k, v] of Object.entries(obj))
-    if (!allowed.has(k) && !isEmpty(v)) return `${where}.${k} is not allowed`;
+  const folded = new Map([...allowed].map((a) => [a.toUpperCase(), a]));
+  for (const [k, v] of Object.entries(obj)) {
+    if (allowed.has(k)) continue;
+    if (!/^[\x21-\x7e]+$/.test(k)) return `${where}: key ${JSON.stringify(k)} is not allowed`;
+    const variant = folded.get(k.toUpperCase());
+    if (variant) return `${where}.${k} is a case variant of ${variant} (not allowed)`;
+    if (!isEmpty(v)) return `${where}.${k} is not allowed`;
+  }
   return null;
 }
+
+const LOG_OPTS = new Set(['max-size', 'max-file', 'compress']);
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -189,13 +205,7 @@ export async function validateCreate(
   const mem = Number(hc.Memory);
   if (!Number.isInteger(mem) || mem < 32 * 1048576 || mem > cfg.maxMemoryMb * 1048576)
     return deny('HostConfig.Memory out of range');
-  if (
-    hc.MemorySwap !== undefined &&
-    hc.MemorySwap !== null &&
-    Number(hc.MemorySwap) !== mem &&
-    Number(hc.MemorySwap) !== 0
-  )
-    return deny('swap is not allowed (MemorySwap must equal Memory)');
+  if (Number(hc.MemorySwap) !== mem) return deny('swap is not allowed (MemorySwap must equal Memory)');
   if (!(Number(hc.NanoCpus) > 0) && !(Number(hc.CpuQuota) > 0)) return deny('a CPU limit is required');
   const pids = Number(hc.PidsLimit);
   if (!Number.isInteger(pids) || pids < 1 || pids > 65_536)
@@ -230,13 +240,35 @@ export async function validateCreate(
     return deny('negative OomScoreAdj is not allowed');
   if (hc.ShmSize !== undefined && hc.ShmSize !== null && Number(hc.ShmSize) > 1024 * 1048576)
     return deny('ShmSize too large');
-  if (
-    isObj(hc.RestartPolicy) &&
-    !['', 'no', 'always', 'unless-stopped', 'on-failure'].includes(String(hc.RestartPolicy.Name ?? ''))
-  )
-    return deny('invalid RestartPolicy');
-  if (isObj(hc.LogConfig) && !['json-file', 'local', ''].includes(String(hc.LogConfig.Type ?? '')))
+  if (hc.RestartPolicy !== undefined && hc.RestartPolicy !== null) {
+    if (!isObj(hc.RestartPolicy)) return deny('invalid RestartPolicy');
+    const badRp = onlyKeys(hc.RestartPolicy, new Set(['Name', 'MaximumRetryCount']), 'RestartPolicy');
+    if (badRp) return deny(badRp);
+    if (!['', 'no', 'always', 'unless-stopped', 'on-failure'].includes(String(hc.RestartPolicy.Name ?? '')))
+      return deny('invalid RestartPolicy');
+  }
+  // Logs stay on the host and rotated: an app flooding stdout must not fill the disk, and no log
+  // driver may ship them elsewhere.
+  const lc = hc.LogConfig;
+  if (!isObj(lc)) return deny('LogConfig is required');
+  const badLc = onlyKeys(lc, new Set(['Type', 'Config']), 'LogConfig');
+  if (badLc) return deny(badLc);
+  if (lc.Type !== 'json-file' && lc.Type !== 'local')
     return deny('LogConfig.Type must be json-file or local');
+  const lopts = lc.Config ?? {};
+  if (!isObj(lopts)) return deny('invalid LogConfig.Config');
+  for (const [k, v] of Object.entries(lopts))
+    if (!LOG_OPTS.has(k) || typeof v !== 'string') return deny(`log option ${k} is not allowed`);
+  if (lc.Type === 'json-file' && !/^\d+[kmg]?$/.test(String(lopts['max-size'] ?? '')))
+    return deny('json-file logs need a max-size (rotation)');
+  if (hc.Ulimits !== undefined && hc.Ulimits !== null) {
+    if (!Array.isArray(hc.Ulimits)) return deny('invalid Ulimits');
+    for (const u of hc.Ulimits) {
+      if (!isObj(u)) return deny('invalid Ulimits');
+      const badU = onlyKeys(u, new Set(['Name', 'Soft', 'Hard']), 'Ulimits');
+      if (badU) return deny(badU);
+    }
+  }
 
   const nc = body.NetworkingConfig;
   if (nc !== undefined && nc !== null) {

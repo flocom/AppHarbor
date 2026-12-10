@@ -97,6 +97,19 @@ describe('redaction', () => {
     expect(line).toContain(REDACTED);
     expect(r.redact('ab cd')).toBe('ab cd'); // too short to redact
   });
+  it('redacts secrets inside larger base64 blobs and JSON-escaped strings', () => {
+    const secret = 'pa"ss\\word-0123456789';
+    const r = new Redactor([secret]);
+    // HTTP Basic auth: the secret is base64-encoded after "user:" (any byte alignment).
+    for (const user of ['u', 'us', 'usr'])
+      for (const tail of ['', 'x', 'xy']) {
+        const blob = Buffer.from(`${user}:${secret}${tail}`).toString('base64');
+        const out = r.redact(`Authorization: Basic ${blob}`);
+        expect(out, `${user}/${tail}`).toContain(REDACTED);
+        expect(out).not.toContain(blob);
+      }
+    expect(r.redact(JSON.stringify({ password: secret }))).not.toContain('word-0123456789');
+  });
   it('cleans control characters and truncates', () => {
     expect(cleanLogLine('\x1b[31mred\x1b[0m\x07')).toBe('red');
     expect(cleanLogLine('x'.repeat(10), 4)).toBe('xxxx…');
@@ -172,6 +185,62 @@ describe('tar', () => {
         maxEntries: 10,
       }),
     ).rejects.toThrow(/limit|large|exceed/i);
+  });
+  it('refuses symlink chains that escape through another symlink', async () => {
+    // Each target looks contained lexically ("d/.." is "."), but d -> "." is the root, so
+    // "d/.." physically is the root's PARENT; chaining climbs to "/" and reads/writes outside.
+    for (const entries of [
+      [
+        { path: 'r/d', link: '.' },
+        { path: 'r/up', link: 'd/..' },
+      ],
+      [
+        { path: 'r/up', link: 'a/d/../..' }, // order: the escaping link comes first
+        { path: 'r/a/' },
+        { path: 'r/a/d', link: '.' },
+      ],
+      [
+        { path: 'r/x', link: 'y' }, // loops are refused, not followed forever
+        { path: 'r/y', link: 'x/..' },
+      ],
+    ]) {
+      const dir = await tmp();
+      await expect(
+        extractTarGz(gz(tarFromEntries(entries)), {
+          dest: join(dir, 'src'),
+          stripComponents: 1,
+          maxBytes: 1 << 20,
+          maxEntries: 10,
+        }),
+      ).rejects.toThrow(TarSecurityError);
+    }
+    // Ordinary relative links (including through a link without climbing) still work.
+    const ok = await tmp();
+    const res = await extractTarGz(
+      gz(
+        tarFromEntries([
+          { path: 'r/lib/' },
+          { path: 'r/lib/a.js', content: 'a' },
+          { path: 'r/cur', link: 'lib' },
+          { path: 'r/a.js', link: 'cur/a.js' },
+          { path: 'r/lib/up', link: '../lib/a.js' },
+        ]),
+      ),
+      { dest: ok, stripComponents: 1, maxBytes: 1 << 20, maxEntries: 10 },
+    );
+    expect(res.symlinks).toBe(3);
+    expect(await readFile(join(ok, 'a.js'), 'utf8')).toBe('a');
+  });
+  it('charges skipped entries to the size budget (decompression bomb)', async () => {
+    const big = 64 * 1024;
+    const raw = Buffer.concat([
+      entryHeader('r/hard', big, '1' as '0', 0o644),
+      Buffer.alloc(big),
+      Buffer.alloc(1024),
+    ]);
+    await expect(
+      extractTarGz(gz(raw), { dest: await tmp(), stripComponents: 1, maxBytes: 1000, maxEntries: 10 }),
+    ).rejects.toThrow(TarSecurityError);
   });
   it('round-trips a directory with an exclude filter', async () => {
     const src = await tmp();

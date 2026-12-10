@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { Readable } from 'node:stream';
 import { sql } from 'kysely';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -407,13 +408,139 @@ describe('deployer state machine', () => {
       })
       .returning('id')
       .executeTakeFirstOrThrow();
+    // Interrupted mid-switch: the proxy already routes to the container being removed.
+    proxy.text = proxy.text.replace('appharbor-app-shop-a-green', 'appharbor-app-shop-a-blue');
+    const routedAtRemoval: string[] = [];
+    const realRemove = rt.removeContainer.bind(rt);
+    rt.removeContainer = async (id) => {
+      routedAtRemoval.push(proxy.text);
+      return realRemove(id);
+    };
     const d2 = await newDeployer();
     await d2.reconcile();
+    rt.removeContainer = realRemove;
+    for (const t of routedAtRemoval) expect(t).toContain('appharbor-app-shop-a-green:3000');
     expect((await rt.listAppContainers()).map((c) => c.name)).toEqual(['appharbor-app-shop-a-green']);
     expect(rt.networks.has('appnet-ghost')).toBe(false);
     expect(
       await db.selectFrom('platform_jobs').select('status').where('id', '=', job.id).executeTakeFirst(),
     ).toEqual({ status: 'failed' });
+  });
+
+  it('gives up on a source download that stalls (no job left running forever)', async () => {
+    gh.push('acme/shop-a', 'main', files());
+    const realTarball = gh.tarball.bind(gh);
+    let stalled: Readable | null = null;
+    gh.tarball = async () => {
+      // Headers arrived, then the body stops flowing (no socket timeout ever fires).
+      stalled = new Readable({ read() {} });
+      return stalled;
+    };
+    const dt = await newDeployer({ config: { ...(await config()), sourceTimeoutMs: 300 } });
+    await dt.pollRepos();
+    await drain(dt);
+    gh.tarball = realTarball;
+    const last = (await deployments(a.id)).at(-1)!;
+    expect(last.status).toBe('failed');
+    expect(last.error).toMatch(/source download/);
+    expect(stalled!.destroyed).toBe(true);
+    expect((await app(a.id)).status).toBe('live');
+  });
+
+  it('fails jobs / deployments left running by a lost update without a restart', async () => {
+    const job = await db
+      .insertInto('platform_jobs')
+      .values({
+        kind: 'deploy',
+        payload: JSON.stringify({ app_id: a.id }),
+        requested_by: 'x',
+        status: 'running',
+        started_at: sql<Date>`now() - interval '1 hour'`,
+      })
+      .returning('id')
+      .executeTakeFirstOrThrow();
+    const dep = await db
+      .insertInto('deployments')
+      .values({
+        app_id: a.id,
+        commit_sha: 'f'.repeat(40),
+        trigger: 'manual',
+        requested_by: 'x',
+        status: 'building',
+        started_at: sql<Date>`now() - interval '1 hour'`,
+      })
+      .returning('id')
+      .executeTakeFirstOrThrow();
+    await d.tick();
+    expect(
+      await db.selectFrom('platform_jobs').select('status').where('id', '=', job.id).executeTakeFirst(),
+    ).toEqual({ status: 'failed' });
+    expect(
+      await db.selectFrom('deployments').select('status').where('id', '=', dep.id).executeTakeFirst(),
+    ).toEqual({ status: 'failed' });
+    expect((await app(a.id)).status).toBe('live');
+  });
+
+  it('keeps deployment logs of the most recent deployments only (bounded table)', async () => {
+    const b = await addApp('logs-b');
+    const ids: string[] = [];
+    for (let i = 0; i < 30; i++) {
+      const dep = await db
+        .insertInto('deployments')
+        .values({
+          app_id: b.id,
+          commit_sha: 'e'.repeat(40),
+          trigger: 'auto',
+          requested_by: 'x',
+          status: 'failed',
+          created_at: sql<Date>`now() - make_interval(mins => ${60 - i})`,
+        })
+        .returning('id')
+        .executeTakeFirstOrThrow();
+      ids.push(dep.id);
+      await db
+        .insertInto('deployment_logs')
+        .values({ deployment_id: dep.id, seq: 1, stream: 'system', line: `l${i}` })
+        .execute();
+    }
+    // The oldest one is live: its logs are always kept.
+    await db
+      .updateTable('deployed_apps')
+      .set({ current_deployment_id: ids[0]! })
+      .where('id', '=', b.id)
+      .execute();
+    await d.pruneDeploymentLogs(25);
+    const kept = await db
+      .selectFrom('deployment_logs')
+      .select('deployment_id')
+      .where('deployment_id', 'in', ids)
+      .execute();
+    expect(kept.length).toBe(26);
+    expect(kept.map((k) => k.deployment_id)).toContain(ids[0]);
+    expect(kept.map((k) => k.deployment_id)).not.toContain(ids[1]);
+    await db
+      .updateTable('deployed_apps')
+      .set({ current_deployment_id: null })
+      .where('id', '=', b.id)
+      .execute();
+    await db.deleteFrom('deployments').where('app_id', '=', b.id).execute();
+    await db.deleteFrom('deployed_apps').where('id', '=', b.id).execute();
+  });
+
+  it('never routes a platform hostname (console / app-host) to an app', async () => {
+    const evil = await db
+      .insertInto('deployed_apps')
+      .values({ slug: 'hijack', name: 'hijack', repo_full_name: 'acme/hijack', hostname: 'host.apps.test' })
+      .returningAll()
+      .executeTakeFirstOrThrow();
+    const dr = await newDeployer({
+      config: { ...(await config()), reservedHostnames: ['HOST.apps.test', 'console.apps.test'] },
+    });
+    await dr.syncProxy();
+    expect(proxy.text).not.toContain('host.apps.test');
+    expect(proxy.text).toContain('shop-a.apps.test'); // the other apps keep their routes
+    await db.deleteFrom('deployed_apps').where('id', '=', evil.id).execute();
+    await d.syncProxy();
   });
 
   it('cancels and requeues a running build on shutdown', async () => {

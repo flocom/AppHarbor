@@ -39,8 +39,10 @@ const svc = (s: string) => `${PROJECT}-${s}-1`;
 
 const PROXY = ip(svc('proxy'), `${PROJECT}_edge`);
 const GITHUB = ip(svc('fake-github'), `${PROJECT}_deployer-egress`);
-const PG = ip(svc('postgres'), `${PROJECT}_backend`);
-const REDIS = ip(svc('redis'), `${PROJECT}_backend`);
+// The HA data layer is reached the way the platform services reach it: through HAProxy
+// (pg:5432 = Patroni primary, redis:6379 = Sentinel master).
+const PG = ip(svc('haproxy-1'), `${PROJECT}_platform`);
+const REDIS = PG;
 
 const { db, pool } = createDb(`postgres://apphost:${cfg.POSTGRES_PASSWORD}@${PG}:5432/apphost`, 4);
 const redis = new Redis({ host: REDIS, port: 6379, password: cfg.REDIS_PASSWORD, lazyConnect: true });
@@ -475,7 +477,21 @@ async function main() {
   );
   check(l4.failed === 0, `apps keep serving while the deployer restarts (${l4.total} requests on B)`);
 
-  console.log('\n[8] memory budget (APPS_MEM_BUDGET_MB=1024; A 256 + B 256 live)');
+  // The effective budget is the deployer's (budget.env, computed from the host, wins over the
+  // compose environment): read it from its status row and size C just over what is left.
+  const budget = await waitFor('deployer budget status', async () => {
+    const row = await db
+      .selectFrom('platform_status')
+      .select('state')
+      .where('component', '=', 'deployer')
+      .executeTakeFirst();
+    const b = (row?.state as { budget?: { total_mb: number; used_mb: number } } | undefined)?.budget;
+    return b && b.used_mb >= 512 ? b : undefined;
+  });
+  const cMemory = Math.min(16_384, budget.value.total_mb - budget.value.used_mb + 64);
+  console.log(
+    `\n[8] memory budget (budget ${budget.value.total_mb} MB, ${budget.value.used_mb} MB live; C asks ${cMemory} MB)`,
+  );
   await push('acme/shop-c', nodeFiles('c1'), 'c1');
   const [c] = await db
     .insertInto('deployed_apps')
@@ -484,7 +500,7 @@ async function main() {
       name: 'Shop C',
       repo_full_name: 'acme/shop-c',
       hostname: 'shop-c.apps.e2e.test',
-      memory_mb: 768,
+      memory_mb: cMemory,
     })
     .returningAll()
     .execute();
@@ -493,7 +509,10 @@ async function main() {
     return d?.status === 'failed' ? d : undefined;
   });
   results.budget_refusal = { error: cdep.value.error };
-  check(/budget/i.test(cdep.value.error ?? ''), `C (768 MB) refused by the budget: ${cdep.value.error}`);
+  check(
+    /budget/i.test(cdep.value.error ?? ''),
+    `C (${cMemory} MB) refused by the budget: ${cdep.value.error}`,
+  );
   check(
     !docker('ps', '-a', '--filter', 'label=appharbor.app=shop-c', '--format', '{{.Names}}'),
     'no container for C',

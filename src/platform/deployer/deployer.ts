@@ -49,7 +49,13 @@ import {
   decryptEnvValue,
   getSetting,
 } from '../shared/secrets.js';
-import { SHA_RE, appContainerName, appImageRepo, appNetworkName } from '../shared/validation.js';
+import {
+  SHA_RE,
+  appContainerName,
+  appImageRepo,
+  appNetworkName,
+  isValidHostname,
+} from '../shared/validation.js';
 
 export type App = Selectable<DeployedAppsTable>;
 export type Deployment = Selectable<DeploymentsTable>;
@@ -86,6 +92,13 @@ export interface DeployerConfig {
   /** Container id/name of the deployer itself (joined to app networks to probe), null in tests. */
   selfContainer: string | null;
   jobPollMs?: number;
+  /**
+   * Hostnames served by the platform itself (PUBLIC_URL's host, CONSOLE_HOSTNAME): an app site
+   * for one of them would take precedence over the app-host / console sites in Caddy.
+   */
+  reservedHostnames?: string[];
+  /** Deadline for downloading + extracting the source tarball (default: buildTimeoutMs). */
+  sourceTimeoutMs?: number;
   statusIntervalMs?: number;
   healthIntervalMs?: number;
 }
@@ -235,6 +248,7 @@ export class Deployer {
     if (this.deps.redisAcl)
       this.loops.push(loop('redis-acl', 300_000, () => this.deps.redisAcl!.reapplyAll()));
     this.loops.push(loop('build-cache', 6 * 3600_000, () => this.rt.pruneBuildCache()));
+    this.loops.push(loop('deployment-logs', 6 * 3600_000, () => this.pruneDeploymentLogs()));
   }
 
   /** Graceful stop: running builds are cancelled and their jobs requeued; deploy phases finish. */
@@ -284,7 +298,9 @@ export class Deployer {
           : null;
       const run: RunningJob = { job, appId, ac: new AbortController(), requeue: false };
       this.running.set(job.id, run);
-      void this.runJob(run).finally(() => this.running.delete(job.id));
+      void this.runJob(run)
+        .catch((e) => this.log.error({ job_id: job.id, err: errMsg(e) }, 'job bookkeeping failed'))
+        .finally(() => this.running.delete(job.id));
     }
   }
 
@@ -304,20 +320,42 @@ export class Deployer {
       }
     }
     if (status === 'queued') {
-      await this.db
-        .updateTable('platform_jobs')
-        .set({ status: 'queued', started_at: null })
-        .where('id', '=', job.id)
-        .execute();
+      await this.persist(log, () =>
+        this.db
+          .updateTable('platform_jobs')
+          .set({ status: 'queued', started_at: null })
+          .where('id', '=', job.id)
+          .execute(),
+      );
       log.info('job requeued (shutdown)');
       return;
     }
-    await this.db
-      .updateTable('platform_jobs')
-      .set({ status, finished_at: now(), result: JSON.stringify(result) })
-      .where('id', '=', job.id)
-      .execute();
+    await this.persist(log, () =>
+      this.db
+        .updateTable('platform_jobs')
+        .set({ status, finished_at: now(), result: JSON.stringify(result) })
+        .where('id', '=', job.id)
+        .execute(),
+    );
     log[status === 'done' ? 'info' : 'warn']({ result }, 'job finished');
+  }
+
+  /**
+   * Record a job's outcome even across a database outage longer than the pool's failover retry
+   * window: a job must never stay 'running' while this process lives (the app stays busy, so no
+   * other job of it starts meanwhile). On shutdown we give up; the next start fails the job.
+   */
+  private async persist(log: Logger, write: () => Promise<unknown>): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await write();
+        return;
+      } catch (e) {
+        if (this.stopping) throw e;
+        log.error({ err: errMsg(e), attempt }, 'could not record the job outcome; retrying');
+        await sleep(Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5)), this.stopAc.signal);
+      }
+    }
   }
 
   private async dispatch(run: RunningJob): Promise<Record<string, unknown> | void> {
@@ -759,14 +797,7 @@ export class Deployer {
       const started = Date.now();
       try {
         dlog.write('system', `fetching ${app.repo_full_name}@${sha.slice(0, 12)}`);
-        const tgz = await this.deps.github.tarball(app.repo_full_name, sha, token, this.cfg.maxTarballBytes);
-        const ex = await extractTarGz(tgz, {
-          dest: join(dir, 'src'),
-          stripComponents: 1,
-          maxBytes: this.cfg.maxSourceBytes,
-          maxEntries: 200_000,
-          onWarning: (w) => dlog.write('system', w),
-        });
+        const ex = await this.fetchSource(app, sha, token, join(dir, 'src'), opts.signal, dlog);
         dlog.write('system', `source extracted: ${ex.files} files, ${Math.round(ex.bytes / 1024)} KiB`);
         this.checkSignal(opts.signal);
         const plan = await planBuild({
@@ -778,7 +809,10 @@ export class Deployer {
           port: app.port,
         });
         if (plan.generated) {
-          await writeFile(join(plan.contextDir, PLATFORM_DOCKERFILE), plan.generated, { mode: 0o644 });
+          // Never write through whatever the repository put at that path (a symlink, say).
+          const generatedPath = join(plan.contextDir, PLATFORM_DOCKERFILE);
+          await rm(generatedPath, { force: true, recursive: true });
+          await writeFile(generatedPath, plan.generated, { mode: 0o644, flag: 'wx' });
           dlog.write(
             'system',
             `no Dockerfile: building with the platform Node.js template (${PLATFORM_DOCKERFILE})`,
@@ -806,6 +840,49 @@ export class Deployer {
         await rm(dir, { recursive: true, force: true }).catch(() => undefined);
       }
     });
+  }
+
+  /**
+   * Download and extract the tarball under one deadline: socket timeouts only catch silence,
+   * not a body that trickles forever, and a stuck download would hold a build slot for good.
+   */
+  private async fetchSource(
+    app: App,
+    sha: string,
+    token: string,
+    dest: string,
+    signal: AbortSignal,
+    dlog: DeploymentLog,
+  ) {
+    const timeoutMs = this.cfg.sourceTimeoutMs ?? this.cfg.buildTimeoutMs;
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+    let tgz: Readable | null = null;
+    const onAbort = () =>
+      tgz?.destroy(
+        new Error(
+          signal.aborted ? 'cancelled' : `source download timed out after ${Math.round(timeoutMs / 1000)} s`,
+        ),
+      );
+    deadline.addEventListener('abort', onAbort, { once: true });
+    try {
+      tgz = await this.deps.github.tarball(app.repo_full_name, sha, token, this.cfg.maxTarballBytes);
+      if (deadline.aborted) onAbort();
+      return await extractTarGz(tgz, {
+        dest,
+        stripComponents: 1,
+        maxBytes: this.cfg.maxSourceBytes,
+        maxEntries: 200_000,
+        onWarning: (w) => dlog.write('system', w),
+      });
+    } catch (e) {
+      if (signal.aborted) throw new Cancelled();
+      if (deadline.aborted)
+        throw new Error(`source download timed out after ${Math.round(timeoutMs / 1000)} s`, { cause: e });
+      throw e;
+    } finally {
+      deadline.removeEventListener('abort', onAbort);
+      tgz?.destroy();
+    }
   }
 
   private async waitHealthy(app: App, id: string, network: string, signal: AbortSignal, dlog: DeploymentLog) {
@@ -902,7 +979,15 @@ export class Deployer {
         .where('status', '!=', 'deleting')
         .execute();
       const containers = await this.rt.listAppContainers();
-      const routes: RouteEntry[] = apps.map((a) => {
+      const reserved = new Set((this.cfg.reservedHostnames ?? []).map((h) => h.toLowerCase()));
+      // One bad row must not take every app's routes down (renderAppsCaddy throws on it).
+      const routable = apps.filter((a) => {
+        const okHost = isValidHostname(a.hostname) && !reserved.has(a.hostname.toLowerCase());
+        if (!okHost)
+          this.log.error({ slug: a.slug, hostname: a.hostname }, 'refusing to route this hostname');
+        return okHost;
+      });
+      const routes: RouteEntry[] = routable.map((a) => {
         if (override && override.slug === a.slug)
           return { hostname: a.hostname, upstream: override.upstream };
         const c = containers.find(
@@ -926,6 +1011,25 @@ export class Deployer {
       for (const t of img.tags) await this.rt.removeImage(t);
       if (!img.tags.length) await this.rt.removeImage(img.id);
     }
+  }
+
+  /**
+   * deployment_logs grows with every deploy (up to 20k lines each, auto deploys on every push):
+   * keep the logs of the `keep` most recent deployments of each app, and of its live one.
+   */
+  async pruneDeploymentLogs(keep = 25): Promise<void> {
+    const r = await sql`
+      DELETE FROM deployment_logs l
+      USING (
+        SELECT id FROM (
+          SELECT d.id, row_number() OVER (PARTITION BY d.app_id ORDER BY d.created_at DESC, d.id DESC) AS rn
+          FROM deployments d
+          WHERE NOT EXISTS (SELECT 1 FROM deployed_apps a WHERE a.current_deployment_id = d.id)
+        ) ranked
+        WHERE rn > ${keep}
+      ) old
+      WHERE l.deployment_id = old.id`.execute(this.db);
+    if (r.numAffectedRows) this.log.info({ lines: Number(r.numAffectedRows) }, 'pruned old deployment logs');
   }
 
   // ---------------------------------------------------------------- delete
@@ -1130,16 +1234,25 @@ export class Deployer {
       apps.filter((a) => !a.deleted_at && a.status !== 'deleting').map((a) => [a.slug, a]),
     );
     const containers = await this.rt.listAppContainers();
+    const orphans: AppContainer[] = [];
     for (const c of containers) {
       const app = active.get(c.slug);
       const keep = app && app.current_deployment_id && c.deploymentId === app.current_deployment_id;
-      if (keep) {
-        if (c.state !== 'running') {
-          this.log.warn({ container: c.name }, 'live container not running; starting it');
-          await this.rt.startContainer(c.id).catch((e) => this.log.error({ err: errMsg(e) }, 'start failed'));
-        }
+      if (!keep) {
+        orphans.push(c);
         continue;
       }
+      if (c.state !== 'running') {
+        this.log.warn({ container: c.name }, 'live container not running; starting it');
+        await this.rt.startContainer(c.id).catch((e) => this.log.error({ err: errMsg(e) }, 'start failed'));
+      }
+    }
+    // Interrupted mid-switch, the proxies may still route to a container the database does not
+    // consider live: point them back at the live containers BEFORE removing anything.
+    await this.syncProxy().catch((e) =>
+      this.log.error({ err: errMsg(e) }, 'proxy sync before orphan cleanup failed'),
+    );
+    for (const c of orphans) {
       this.log.warn({ container: c.name }, 'removing orphan app container');
       await this.rt.stopContainer(c.id, 5).catch(() => undefined);
       await this.rt.removeContainer(c.id).catch((e) => this.log.error({ err: errMsg(e) }, 'remove failed'));
@@ -1185,8 +1298,43 @@ export class Deployer {
     if (this.deps.pg) this.status.warnings = await this.deps.pg.audit();
   }
 
+  /**
+   * Jobs / deployments marked running in the database that this process is not running (a
+   * bookkeeping write that never landed): fail them instead of leaving them running forever.
+   * Only one deployer is active (advisory lock), so anything not in this.running is stale.
+   */
+  private async failStaleWork(): Promise<void> {
+    const ids = [...this.running.keys()];
+    const busyApps = [...this.running.values()].map((r) => r.appId).filter((a): a is string => !!a);
+    const grace = sql<Date>`now() - interval '5 minutes'`;
+    const jobs = await this.db
+      .updateTable('platform_jobs')
+      .set({
+        status: 'failed',
+        finished_at: now(),
+        result: JSON.stringify({ error: 'lost by the deployer (no longer running)' }),
+      })
+      .where('status', '=', 'running')
+      .where('kind', 'in', [...DEPLOYER_JOB_KINDS])
+      .where('started_at', '<', grace)
+      .where(sql<boolean>`NOT (id::text = ANY(${sql.val(ids)}::text[]))`)
+      .returning('id')
+      .execute();
+    const deps = await this.db
+      .updateTable('deployments')
+      .set({ status: 'failed', finished_at: now(), error: 'interrupted (lost by the deployer)' })
+      .where('status', 'in', ['building', 'deploying'])
+      .where(sql<boolean>`coalesce(started_at, created_at) < ${grace}`)
+      .where(sql<boolean>`NOT (app_id::text = ANY(${sql.val(busyApps)}::text[]))`)
+      .returning('id')
+      .execute();
+    if (jobs.length || deps.length)
+      this.log.warn({ jobs: jobs.length, deployments: deps.length }, 'failed stale running work');
+  }
+
   /** Periodic: health of dependencies, proxy attachment of live app networks, status row. */
   async tick(): Promise<void> {
+    await this.failStaleWork().catch((e) => this.log.error({ err: errMsg(e) }, 'stale work sweep failed'));
     try {
       await this.rt.ping();
       this.status.docker = { ok: true, error: null };

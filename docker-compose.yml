@@ -638,6 +638,7 @@ services:
     group_add: ['${DOCKER_GID:-999}']
     environment:
       NODE_ENV: production
+      SERVICE_NAME: docker-guard
       LOG_LEVEL: ${LOG_LEVEL:-info}
       APPS_NETWORK_POOL: ${APPS_NETWORK_POOL:-10.213.0.0/16}
       APPHARBOR_STACK_PROJECT: ${COMPOSE_PROJECT_NAME:-shopify-app-host}
@@ -700,6 +701,18 @@ services:
       DEPLOYER_BUILD_TIMEOUT_SECONDS: ${DEPLOYER_BUILD_TIMEOUT_SECONDS:-900}
       DEPLOYER_HEALTH_TIMEOUT_SECONDS: ${DEPLOYER_HEALTH_TIMEOUT_SECONDS:-120}
       DEPLOYER_KEEP_IMAGES: ${DEPLOYER_KEEP_IMAGES:-3}
+      DEPLOYER_BUILD_CONCURRENCY: ${DEPLOYER_BUILD_CONCURRENCY:-1}
+      DEPLOYER_JOB_CONCURRENCY: ${DEPLOYER_JOB_CONCURRENCY:-2}
+      DEPLOYER_DRAIN_SECONDS: ${DEPLOYER_DRAIN_SECONDS:-10}
+      DEPLOYER_STOP_GRACE_SECONDS: ${DEPLOYER_STOP_GRACE_SECONDS:-30}
+      DEPLOYER_MAX_TARBALL_MB: ${DEPLOYER_MAX_TARBALL_MB:-200}
+      DEPLOYER_MAX_SOURCE_MB: ${DEPLOYER_MAX_SOURCE_MB:-1024}
+      DEPLOYER_APP_PIDS_LIMIT: ${DEPLOYER_APP_PIDS_LIMIT:-512}
+      DEPLOYER_APP_TMPFS_MB: ${DEPLOYER_APP_TMPFS_MB:-128}
+      # Base image of the generated Node.js Dockerfile. Left as a tag so operators pick up Node 22
+      # security patches with `docker pull node:22-bookworm-slim` (builds use the daemon's local
+      # copy, pulled on first use). Set name:tag@sha256:<digest> to pin it for reproducible builds.
+      DEPLOYER_NODE_IMAGE: ${DEPLOYER_NODE_IMAGE:-node:22-bookworm-slim}
       DEPLOYER_APPS_CGROUP_PARENT: ${DEPLOYER_APPS_CGROUP_PARENT-shopify-apps.slice}
       DEPLOYER_BUILD_CGROUP_PARENT: ${DEPLOYER_BUILD_CGROUP_PARENT-shopify-apps.slice}
       DOCKER_HOST: unix:///run/docker-guard/docker.sock
