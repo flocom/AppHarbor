@@ -73,6 +73,11 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true;
     runner.stop();
+    // Hard cap: closing the pool waits for checked-out connections; never hang a deploy on it.
+    setTimeout(() => {
+      logger.warn('worker shutdown timed out; exiting');
+      process.exit(0);
+    }, ctx.env.SHUTDOWN_TIMEOUT_MS + 5_000).unref();
     logger.info({ running_jobs: running.size }, 'worker shutting down');
     jobs.forEach((j) => j.stop());
     clearInterval(hb);
