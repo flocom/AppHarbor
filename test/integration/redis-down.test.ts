@@ -29,7 +29,7 @@ describe('Redis unavailable on request paths', () => {
     await t.close();
   });
 
-  async function timed(p: Promise<Response>) {
+  async function timed(p: Response | Promise<Response>) {
     const start = Date.now();
     const res = await p;
     return { res, ms: Date.now() - start };

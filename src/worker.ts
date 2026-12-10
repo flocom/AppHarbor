@@ -1,49 +1,20 @@
 import { writeFileSync } from 'node:fs';
 import { Cron } from 'croner';
-import type { Ctx } from './context.js';
+
 import { logger } from './lib/logger.js';
-import { acquireLock } from './lib/redis.js';
 import { sleep } from './lib/lifecycle.js';
 import { closeContext, createContext, mirrorApps } from './bootstrap.js';
+import { createJobRunner } from './jobs/runner.js';
 import { consolidateJob, maintenanceJob, monthlyResetJob, quotaJob, retentionJob } from './jobs/index.js';
 
 process.env.SERVICE_NAME ??= 'worker';
 const HEARTBEAT = '/tmp/worker-heartbeat';
 
-/** Run a job under a cluster-wide Redis lock so two workers never run it concurrently. */
-const running = new Set<Promise<void>>();
-let stopping = false;
-
-async function runLocked(ctx: Ctx, name: string, ttlMs: number, fn: () => Promise<unknown>) {
-  if (stopping) return;
-  const p = runLockedInner(ctx, name, ttlMs, fn);
-  running.add(p);
-  try {
-    await p;
-  } finally {
-    running.delete(p);
-  }
-}
-
-async function runLockedInner(ctx: Ctx, name: string, ttlMs: number, fn: () => Promise<unknown>) {
-  const release = await acquireLock(ctx.redis, `lock:job:${name}`, ttlMs);
-  if (!release) {
-    logger.info({ job: name }, 'job already running elsewhere; skipped');
-    return;
-  }
-  const start = Date.now();
-  try {
-    const result = await fn();
-    logger.info({ job: name, ms: Date.now() - start, result }, 'job finished');
-  } catch (e) {
-    logger.error({ job: name, err: (e as Error).message }, 'job failed');
-  } finally {
-    await release();
-  }
-}
-
 async function main() {
   const ctx = await createContext();
+  const runner = createJobRunner(ctx.redis);
+  const { running } = runner;
+  let shuttingDown = false;
   ctx.registry.reload();
   await mirrorApps(ctx, ctx.registry.all());
   ctx.registry.onChange(
@@ -73,16 +44,16 @@ async function main() {
     const opts = { timezone: 'UTC', protect: true } as const;
     jobs.push(
       new Cron('*/15 * * * *', opts, () =>
-        runLocked(ctx, 'consolidate', 14 * 60_000, () => consolidateJob(ctx)),
+        runner.runLocked('consolidate', 14 * 60_000, () => consolidateJob(ctx)),
       ),
-      new Cron('5 * * * *', opts, () => runLocked(ctx, 'quota', 55 * 60_000, () => quotaJob(ctx))),
+      new Cron('5 * * * *', opts, () => runner.runLocked('quota', 55 * 60_000, () => quotaJob(ctx))),
       new Cron('1 0 1 * *', opts, () =>
-        runLocked(ctx, 'monthly-reset', 60 * 60_000, () => monthlyResetJob(ctx)),
+        runner.runLocked('monthly-reset', 60 * 60_000, () => monthlyResetJob(ctx)),
       ),
       new Cron('*/5 * * * *', opts, () =>
-        runLocked(ctx, 'maintenance', 4 * 60_000, () => maintenanceJob(ctx)),
+        runner.runLocked('maintenance', 4 * 60_000, () => maintenanceJob(ctx)),
       ),
-      new Cron('30 3 * * *', opts, () => runLocked(ctx, 'retention', 30 * 60_000, () => retentionJob(ctx))),
+      new Cron('30 3 * * *', opts, () => runner.runLocked('retention', 30 * 60_000, () => retentionJob(ctx))),
     );
     logger.info(
       {
@@ -99,8 +70,9 @@ async function main() {
   }
 
   const shutdown = async () => {
-    if (stopping) return;
-    stopping = true;
+    if (shuttingDown) return;
+    shuttingDown = true;
+    runner.stop();
     logger.info({ running_jobs: running.size }, 'worker shutting down');
     jobs.forEach((j) => j.stop());
     clearInterval(hb);
