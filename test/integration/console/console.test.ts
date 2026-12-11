@@ -215,7 +215,7 @@ describe('apps, jobs, env vars, step-up and audit', () => {
     const bad = await admin.post('/api/apps', { name: 'Bad', slug: 'Bad_Slug', repo_full_name: 'octo/x' });
     expect(bad.status).toBe(400);
     // The app-host's own hostname (PUBLIC_URL) can never be claimed by an app.
-    const hub = await admin.post('/api/apps', { name: 'Hub', slug: 'hub', repo_full_name: 'octo/x' });
+    const hub = await admin.post('/api/apps', { name: 'Hub', slug: 'platform', repo_full_name: 'octo/x' });
     expect(hub.status).toBe(409);
   });
 

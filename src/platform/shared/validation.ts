@@ -22,6 +22,7 @@ export const RESERVED_SLUGS: ReadonlySet<string> = new Set([
   'dashboard',
   'deployer',
   'docker',
+  'hub',
   'internal',
   'localhost',
   'mail',

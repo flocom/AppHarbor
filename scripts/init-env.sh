@@ -2,8 +2,15 @@
 # Create or complete .env: generates every random secret the stack needs and never overwrites a
 # value that is already set.
 #
-#   scripts/init-env.sh [--env-file PATH]
+#   scripts/init-env.sh [--domain DOMAIN] [--env-file PATH]
 #
+# - --domain example.com fills in the three hostnames from ONE domain (only those still unset):
+#     PLATFORM_BASE_DOMAIN=example.com     apps at https://<slug>.example.com
+#     PUBLIC_URL=https://hub.example.com   the app-host
+#     CONSOLE_HOSTNAME=console.example.com the admin console
+#   Everything is then one level under the domain: a single tunnel public hostname
+#   (*.example.com) and a single wildcard DNS record serve all of it, covered by the free
+#   Cloudflare certificate.
 # - .env missing: copied from .env.example, mode 0600.
 # - Each secret below that is absent, empty or still a placeholder of .env.example
 #   ("change-me...", "REPLACE_WITH...") gets a fresh random value:
@@ -21,6 +28,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
 ENV_FILE=$REPO_DIR/.env
+DOMAIN=
 EXAMPLE=$REPO_DIR/.env.example
 DOCKER_SOCK=${DOCKER_SOCK:-/var/run/docker.sock}
 
@@ -41,6 +49,13 @@ usage() {
 
 while [[ $# -gt 0 ]]; do
   case $1 in
+    --domain)
+      [[ $# -ge 2 ]] || die "--domain needs a domain, e.g. --domain example.com"
+      DOMAIN=$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')
+      [[ $DOMAIN =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] ||
+        die "--domain: '$2' is not a bare domain (no scheme, no path), e.g. example.com"
+      shift
+      ;;
     --env-file)
       [[ $# -ge 2 ]] || die "--env-file needs a path"
       ENV_FILE=$2
@@ -106,6 +121,19 @@ done
 if placeholder "$(get_var TOKEN_ENCRYPTION_KEYS)"; then
   set_var TOKEN_ENCRYPTION_KEYS "k1:$(rand_b64)"
   generated+=(TOKEN_ENCRYPTION_KEYS)
+fi
+
+unset_host() { local v; v=$(get_var "$1"); [[ -z $v || $v == *example.com* ]]; }
+if [[ -n $DOMAIN ]]; then
+  for pair in "PLATFORM_BASE_DOMAIN=$DOMAIN" "PUBLIC_URL=https://hub.$DOMAIN" "CONSOLE_HOSTNAME=console.$DOMAIN"; do
+    var=${pair%%=*}
+    if unset_host "$var"; then
+      set_var "$var" "${pair#*=}"
+      log "$pair"
+    else
+      log "$var already set ($(get_var "$var")): kept"
+    fi
+  done
 fi
 
 gid=

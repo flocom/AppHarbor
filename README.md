@@ -59,11 +59,20 @@ curl -L https://github.com/flocom/AppHarbor/archive/refs/heads/main.tar.gz | tar
 ```
 
 ```bash
-scripts/init-env.sh                       # creates .env (mode 0600) and generates every secret; never overwrites
+scripts/init-env.sh --domain example.com  # creates .env (0600), every secret, and the hostnames below; never overwrites
 ```
 
-Then edit `.env` for what only you know: `PUBLIC_URL`, `PLATFORM_BASE_DOMAIN`, `CONSOLE_HOSTNAME`,
-`CLOUDFLARE_TUNNEL_TOKEN`, `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD` and the per-app client secrets
+One domain is all it takes (a dedicated one, or one whose other names are explicit DNS records):
+
+| Address                       | What                                             |
+| ----------------------------- | ------------------------------------------------ |
+| `https://<slug>.example.com`  | each app you deploy (slug chosen in the console) |
+| `https://hub.example.com`     | the app-host (`PUBLIC_URL`)                      |
+| `https://console.example.com` | the admin console (`CONSOLE_HOSTNAME`)           |
+
+Everything sits one level under the domain, so Cloudflare needs **one** tunnel public hostname
+(`*.example.com` → `http://proxy:8080`) and **one** wildcard DNS record, all covered by the free
+certificate. Then edit `.env` for what only you know: `CLOUDFLARE_TUNNEL_TOKEN`, `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD` and the per-app client secrets
 (the script lists what is left). Copy `TOKEN_ENCRYPTION_KEYS`, `BACKUP_CIPHER_PASS` (and ideally
 the whole `.env`) to a password manager **off the host**: without them neither the stored tokens
 nor the backups can be recovered.
@@ -212,11 +221,14 @@ app-pool firewall, the per-app database and Redis users) is automatic.
 1. **Host.** A linux/arm64 or amd64 VM with Docker Engine + the compose plugin (see
    [Deploying on Oracle Cloud](#deploying-on-oracle-cloud--cloudflare-tunnel)), the checkout, then
    `sudo scripts/install-slice.sh`.
-2. **`.env`.** `scripts/init-env.sh`, then fill in `PUBLIC_URL`, `PLATFORM_BASE_DOMAIN`,
-   `CONSOLE_HOSTNAME` and the per-app client secrets. Back up `TOKEN_ENCRYPTION_KEYS`,
+2. **`.env`.** `scripts/init-env.sh --domain example.com` (sets `PLATFORM_BASE_DOMAIN`,
+   `PUBLIC_URL=https://hub.example.com` and `CONSOLE_HOSTNAME=console.example.com`), then fill in
+   the per-app client secrets. Back up `TOKEN_ENCRYPTION_KEYS`,
    `BACKUP_CIPHER_PASS` and the whole `.env` off the host.
 3. **Cloudflare Tunnel.** Zero Trust → Networks → Tunnels → _Create a tunnel_ (cloudflared) → copy
-   the token into `CLOUDFLARE_TUNNEL_TOKEN`. Add three **public hostnames**, all with the service
+   the token into `CLOUDFLARE_TUNNEL_TOKEN`. With `--domain`, a **single public hostname**
+   `*.example.com` → `http://proxy:8080` serves the app-host, the console and every app (the proxy
+   routes by `Host`). With hostnames of your own choosing, add one per name, all with the service
    `http://proxy:8080`:
 
    | Public hostname            | Served by                                            |
@@ -232,10 +244,11 @@ app-pool firewall, the per-app database and Redis users) is automatic.
    a connection to the stopped proxy fail once; cloudflared keeps origin connections alive, so
    the spread is per connection, not per request). Caddy routes by `Host`.
 
-4. **DNS.** The dashboard creates the records of the `PUBLIC_URL` host and `CONSOLE_HOSTNAME`.
-   Add the wildcard by hand: a **proxied CNAME** `*.<PLATFORM_BASE_DOMAIN>` →
-   `<tunnel-id>.cfargotunnel.com`. TLS ends at Cloudflare (Universal SSL covers one level of
-   wildcard under your zone; deeper names need an Advanced certificate).
+4. **DNS.** With `--domain`, only the wildcard is needed. Otherwise the dashboard creates the
+   records of the `PUBLIC_URL` host and `CONSOLE_HOSTNAME`. Add the wildcard by hand: a **proxied CNAME** `*.<PLATFORM_BASE_DOMAIN>` →
+   `<tunnel-id>.cfargotunnel.com`. Records you already have (`www`, `mail`, ...) keep priority over
+   the wildcard. TLS ends at Cloudflare (Universal SSL covers one level of wildcard under your
+   zone; deeper names such as `*.apps.example.com` need an Advanced certificate).
 5. **Cloudflare Access** for the console: Zero Trust → Access → Applications → _Self-hosted_,
    domain `CONSOLE_HOSTNAME`, an _Allow_ policy on named emails, session ≤ 24 h. Put the
    **Application Audience (AUD) Tag** in `CF_ACCESS_AUD` and `<team>.cloudflareaccess.com` in
@@ -861,9 +874,9 @@ and no deploy happens until it is replaced. There are no webhooks: the deployer 
 
 ### 2. Hostnames (Cloudflare)
 
-- `.env`: `PLATFORM_BASE_DOMAIN=apps.example.com` (each app is served at
-  `<slug>.apps.example.com`; the slug is chosen when the app is created and cannot be changed) and
-  `CONSOLE_HOSTNAME=console.example.com`.
+- `.env`: `PLATFORM_BASE_DOMAIN=example.com` (set by `init-env.sh --domain`): each app is served
+  at `<slug>.example.com`; the slug is chosen when the app is created and cannot be changed
+  (`hub`, `console`, `www`, `api`, ... are reserved).
 - Tunnel public hostnames and the wildcard DNS record: steps 3 and 4 of the
   [First-time setup checklist](#first-time-setup-checklist). TLS ends at Cloudflare; the apps see
   `X-Forwarded-Proto: https`. Both proxies serve every app (they import the same generated file
