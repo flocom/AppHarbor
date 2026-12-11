@@ -861,8 +861,9 @@ and no deploy happens until it is replaced. There are no webhooks: the deployer 
 
 ### 2. Hostnames (Cloudflare)
 
-- `.env`: `PLATFORM_BASE_DOMAIN=apps.example.com` (apps default to `<slug>.apps.example.com`;
-  a custom hostname per app is possible) and `CONSOLE_HOSTNAME=console.example.com`.
+- `.env`: `PLATFORM_BASE_DOMAIN=apps.example.com` (each app is served at
+  `<slug>.apps.example.com`; the slug is chosen when the app is created and cannot be changed) and
+  `CONSOLE_HOSTNAME=console.example.com`.
 - Tunnel public hostnames and the wildcard DNS record: steps 3 and 4 of the
   [First-time setup checklist](#first-time-setup-checklist). TLS ends at Cloudflare; the apps see
   `X-Forwarded-Proto: https`. Both proxies serve every app (they import the same generated file
