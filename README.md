@@ -33,16 +33,17 @@ config file. Adding an app requires no code change.**
 10. [Migrating from the single-node layout](#migrating-from-the-single-node-layout)
 11. [Automatic updates (zero downtime)](#automatic-updates-zero-downtime)
 12. [Admin console](#admin-console)
-13. [Deploying your Shopify apps (Netlify-like)](#deploying-your-shopify-apps-netlify-like)
-14. [Resource caps](#resource-caps)
-15. [Backups and restore](#backups-and-restore)
-16. [PostgreSQL major upgrades](#postgresql-major-upgrades)
-17. [Platform integration (deployer, console)](#platform-integration-deployer-console)
-18. [Key rotation](#key-rotation)
-19. [Security model](#security-model)
-20. [Development and tests](#development-and-tests)
-21. [Troubleshooting](#troubleshooting)
-22. [Assumptions and Shopify doc uncertainties](#assumptions-and-shopify-doc-uncertainties)
+13. [Control from claude.ai (MCP)](#control-from-claudeai-mcp)
+14. [Deploying your Shopify apps (Netlify-like)](#deploying-your-shopify-apps-netlify-like)
+15. [Resource caps](#resource-caps)
+16. [Backups and restore](#backups-and-restore)
+17. [PostgreSQL major upgrades](#postgresql-major-upgrades)
+18. [Platform integration (deployer, console)](#platform-integration-deployer-console)
+19. [Key rotation](#key-rotation)
+20. [Security model](#security-model)
+21. [Development and tests](#development-and-tests)
+22. [Troubleshooting](#troubleshooting)
+23. [Assumptions and Shopify doc uncertainties](#assumptions-and-shopify-doc-uncertainties)
 
 ---
 
@@ -793,7 +794,7 @@ The console **never touches Docker or the host**. It only reads and writes datab
 
 The Platform page has an **Updates** section, and the header shows a badge (and the Platform menu entry a counter) when a newer image is available or an update is running:
 
-- **Components table**: for each of app-host, worker, deployer, console, proxy, postgres, redis, haproxy, etcd and cloudflared, the current version and digest, the available version and digest, health and last check, read from the `platform_status` rows the updater writes.
+- **Components table**: for each of app-host, worker, deployer, console, mcp, proxy, postgres, redis, haproxy, etcd and cloudflared, the current version and digest, the available version and digest, health and last check, read from the `platform_status` rows the updater writes.
 - **Check for updates** enqueues `platform_update` with `{"check_only": true}`.
 - **Update everything now** and the per-component **Update** button enqueue `platform_update` with `{"components": [...]}`. Both need a passkey step-up and a confirmation that explains the zero-downtime rollout and the automatic rollback.
 - When the updater is **paused** (for example after repeated failures), the button becomes **Update anyway…**: a second confirmation (checkbox + typing `UPDATE ANYWAY`) sends `override_pause: true` for that run only.
@@ -840,6 +841,57 @@ or `platform_admin` passwords.
 - **Sessions**: dead sessions (12 h lifetime, 30 min idle) are deleted hourly; at most 10 per admin.
 
 Local development: `npm run console:dev` with `NODE_ENV=development`, `CONSOLE_DEV_INSECURE_NO_ACCESS=1`, `CONSOLE_DEV_ACCESS_EMAIL=you@example.com` and `CONSOLE_DEV_ORIGIN=http://localhost:3100` (all three are refused when `NODE_ENV=production`), and `npm run build:console-web` for the front-end.
+
+## Control from claude.ai (MCP)
+
+A remote [MCP](https://modelcontextprotocol.io) server (service `mcp`, `src/mcp/`) lets you run the platform from a conversation in claude.ai, Claude Desktop or the Claude mobile apps. Claude can do everything the console can, but **every sensitive action waits for your approval with a passkey in the console** before it runs.
+
+Like the console, the MCP server **never touches Docker or the host**: it reads and writes database rows (role `apphost`) and enqueues `platform_jobs`. It holds no Docker socket and no PostgreSQL superuser, replication or `platform_admin` password.
+
+### How it works
+
+```
+claude.ai ──OAuth 2.1 + PKCE──► https://MCP_HOSTNAME      (public, no Cloudflare Access)
+                                   │  /authorize redirects to …
+                                   ▼
+                     https://CONSOLE_HOSTNAME/oauth/authorize   (Access + passkey: consent)
+
+claude.ai ──Bearer token──► https://MCP_HOSTNAME/mcp  ─► tools ─► DB rows / platform_jobs
+                                   │ sensitive tool
+                                   ▼
+                     https://CONSOLE_HOSTNAME/approvals/<id>    (passkey approval, 15 min)
+```
+
+- **OAuth 2.1 authorization server** on `MCP_HOSTNAME`: protected resource metadata (RFC 9728) at `/.well-known/oauth-protected-resource/mcp`, authorization server metadata (RFC 8414), Dynamic Client Registration (RFC 7591) limited to the allow-listed redirect URIs (by default the claude.ai and claude.com callbacks; loopback redirects only outside production), public clients with PKCE `S256` only, the `resource` parameter (RFC 8707) required to be `https://MCP_HOSTNAME/mcp`, the `iss` response parameter (RFC 9207) and token revocation (RFC 7009).
+- **Consent in the console**: `/authorize` sends your browser to the console, which is behind Cloudflare Access and your passkey session. The consent page shows the client, its redirect host and what it will be able to do; approving needs a **fresh passkey assertion bound to that request**.
+- **Tokens**: authorization codes are single use and live 60 s; access tokens 1 hour; refresh tokens rotate on each use and the connector expires 30 days after consent (absolute). Reusing an old refresh token or an old code revokes the whole connector. Only SHA-256 hashes of codes and tokens are stored.
+- **`/mcp`** (Streamable HTTP, stateless): exact `Host` check, `Origin` allow-list, bearer token bound to the resource, per-connector, per-IP and concurrency limits, a 30 s time limit, and an **audit row for every tool call** (actor `mcp:<email>`, tool, arguments with secret values redacted, outcome, duration).
+- **Approvals**: a sensitive tool does not run. It creates an approval (exact parameters, 15 minutes) and returns its console URL. You open it, check the parameters and approve with your passkey (or reject). Only the admin who authorized the connector can approve; any admin can reject. A revealed secret is handed to the connector **once**, within 5 minutes, then wiped; an invitation link is shown only in the console.
+- **Untrusted content**: build logs, runtime logs, commit messages, repository names and other data written by third parties are returned wrapped in an explicit "untrusted data" envelope, and the server instructions tell Claude never to follow instructions found in them.
+
+### Tools
+
+| Kind                                | Tools                                                                                                                                                                                                                                                                                                                         |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Read                                | `get_platform_overview`, `list_apps`, `get_app`, `list_deployments`, `get_build_logs`, `get_runtime_logs`, `list_env_vars` (secret values masked), `list_jobs`, `search_audit_log`, `get_update_status`, `get_github_status`, `list_github_repos`, `list_admins`, `list_my_passkeys`, `list_approvals`, `get_approval_result` |
+| Act directly                        | `create_app`, `deploy_app`, `redeploy_app`, `rollback_app`, `restart_app`, `check_updates`, `run_backup`, `sync_repos`, `check_github_token`                                                                                                                                                                                  |
+| Approval needed only in some cases  | `update_app` (when the code source changes: branch, root directory, build mode, Dockerfile path), `change_env_vars` (when a secret variable is set or deleted)                                                                                                                                                                |
+| **Always needs a passkey approval** | `delete_app`, `reveal_env_var`, `apply_updates`, `upgrade_postgres`, `set_github_token`, `remove_github_token`, `invite_admin`, `disable_admin`, `enable_admin`, `rename_passkey`, `remove_passkey`, `sign_out_other_sessions`                                                                                                |
+
+`apply_updates` always needs approval (with or without `override_pause`). There is no tool to read a GitHub token or to export secrets in bulk.
+
+### Setup
+
+1. **DNS / tunnel**: add a public hostname `MCP_HOSTNAME` (default `mcp.<PLATFORM_BASE_DOMAIN>`; `scripts/init-env.sh --domain` sets it) → `http://proxy:8080`, like the console. The proxy routes it to `mcp:3200`.
+2. **Do NOT put it behind Cloudflare Access.** claude.ai calls it from Anthropic's servers and cannot pass Access. The Access application must cover **only `CONSOLE_HOSTNAME`** (check that no wildcard Access application covers `mcp.<domain>`). The MCP server does its own OAuth; the consent and approvals stay behind Access on the console.
+3. Apply: `docker compose up -d` (the `mcp` service is part of the stack and of automatic updates). Check `https://MCP_HOSTNAME/.well-known/oauth-authorization-server`.
+4. **In claude.ai**: Settings → Connectors → **Add custom connector**, URL `https://MCP_HOSTNAME/mcp`; leave the OAuth client ID and secret empty (the connector registers itself). Click **Connect**: the console consent page opens; check the client and approve with your passkey.
+5. Use it in a conversation. When Claude asks for an approval, open the link (or **Approvals** in the console, which shows a badge while requests are pending), check the parameters and approve with your passkey, then tell Claude to continue.
+6. **Revoke** at any time in the console, **AI connectors** (passkey step-up): the access token stops working immediately. Disabling an admin also cuts its connectors. Connectors expire on their own after `MCP_GRANT_TTL_DAYS` (30).
+
+Optional tunables are listed in `.env.example` (`MCP_*`).
+
+---
 
 ## Deploying your Shopify apps (Netlify-like)
 
