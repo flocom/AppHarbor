@@ -7,15 +7,8 @@ import { enqueueJob, fail, UUID_RE } from '../lib/http.js';
 import { redactLine } from '../lib/redact.js';
 import { guardRedis } from '../lib/redis-guard.js';
 import { appLogsKey, parseAppLogEntry } from '../lib/status.js';
-import type {
-  createAppSchema,
-  envChangeSchema,
-  updateAppSchema} from '../lib/validation.js';
-import {
-  appHostname,
-  isValidEnvKey,
-  isValidSlug
-} from '../lib/validation.js';
+import type { createAppSchema, envChangeSchema, updateAppSchema } from '../lib/validation.js';
+import { appHostname, isValidEnvKey, isValidSlug } from '../lib/validation.js';
 
 /**
  * Deployed apps: the single implementation behind the console routes (src/console/routes/apps.ts),
