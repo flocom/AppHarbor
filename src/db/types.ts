@@ -273,6 +273,79 @@ export interface PlatformStatusTable {
   updated_at: Generated<Date>;
 }
 
+/** Migration 0005: remote MCP server (OAuth clients, grants, codes, tokens, approvals). */
+export interface McpClientsTable {
+  id: string;
+  client_name: string;
+  redirect_uris: string[];
+  software_id: string | null;
+  software_version: string | null;
+  created_at: Generated<Date>;
+  created_ip: string | null;
+  last_used_at: Date | null;
+}
+
+export interface McpGrantsTable {
+  id: Generated<string>;
+  client_id: string;
+  user_id: string;
+  client_name: string;
+  redirect_uri: string;
+  scope: string;
+  resource: string;
+  created_at: Generated<Date>;
+  activated_at: Date | null;
+  last_used_at: Date | null;
+  expires_at: Date;
+  revoked_at: Date | null;
+  revoked_reason: string | null;
+}
+
+export interface McpAuthCodesTable {
+  code_hash: string;
+  grant_id: string;
+  client_id: string;
+  redirect_uri: string;
+  code_challenge: string;
+  resource: string;
+  scope: string;
+  created_at: Generated<Date>;
+  expires_at: Date;
+  used_at: Date | null;
+}
+
+export interface McpTokensTable {
+  token_hash: string;
+  grant_id: string;
+  kind: 'access' | 'refresh';
+  created_at: Generated<Date>;
+  expires_at: Date;
+  used_at: Date | null;
+}
+
+export type McpApprovalStatus = 'pending' | 'executing' | 'executed' | 'failed' | 'rejected' | 'expired';
+
+export interface McpApprovalsTable {
+  id: Generated<string>;
+  grant_id: string | null;
+  user_id: string;
+  client_name: string;
+  action: string;
+  app_slug: string | null;
+  params: Json;
+  params_encrypted: string | null;
+  summary: string;
+  status: Generated<McpApprovalStatus>;
+  created_at: Generated<Date>;
+  expires_at: Date;
+  decided_by: string | null;
+  decided_at: Date | null;
+  result: Json | null;
+  result_encrypted: string | null;
+  result_expires_at: Date | null;
+  result_delivered_at: Date | null;
+}
+
 export interface Database {
   apps: AppsTable;
   shops: ShopsTable;
@@ -294,6 +367,11 @@ export interface Database {
   admin_sessions: AdminSessionsTable;
   platform_jobs: PlatformJobsTable;
   platform_status: PlatformStatusTable;
+  mcp_clients: McpClientsTable;
+  mcp_grants: McpGrantsTable;
+  mcp_auth_codes: McpAuthCodesTable;
+  mcp_tokens: McpTokensTable;
+  mcp_approvals: McpApprovalsTable;
 }
 
 export type ShopRow = Selectable<ShopsTable>;

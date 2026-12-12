@@ -5,7 +5,7 @@ import type { z } from 'zod';
 import type { PlatformJobKind } from '../../db/types.js';
 import type { ConsoleCtx } from '../context.js';
 import type { ConsoleHonoEnv } from '../types.js';
-import { redactObject } from './redact.js';
+import { auditAs, type Actor } from './actor.js';
 
 export type C = Context<ConsoleHonoEnv>;
 
@@ -44,6 +44,11 @@ export function actorOf(c: C): string {
   return `console:${u?.email ?? c.get('accessEmail') ?? 'anonymous'}`;
 }
 
+/** The console request as an Actor (see ./actor.ts). */
+export function actorFromRequest(c: C): Actor {
+  return { actor: actorOf(c), ip: c.get('ip') ?? null, log: c.get('log') };
+}
+
 /** Append an audit row for a state-changing console action (never with secret values). */
 export async function audit(
   ctx: ConsoleCtx,
@@ -52,19 +57,7 @@ export async function audit(
   details: Record<string, unknown> = {},
   appSlug: string | null = null,
 ): Promise<void> {
-  const safe = redactObject(details) as Record<string, unknown>;
-  await ctx.db
-    .insertInto('audit_log')
-    .values({
-      app_slug: appSlug,
-      shop_domain: null,
-      actor: actorOf(c),
-      action,
-      details: JSON.stringify(safe),
-      ip: c.get('ip') ?? null,
-    })
-    .execute();
-  c.get('log').info({ audit: action, actor: actorOf(c), app: appSlug, details: safe }, 'audit');
+  await auditAs(ctx, actorFromRequest(c), action, details, appSlug);
 }
 
 /**
@@ -72,7 +65,7 @@ export async function audit(
  * instead of piling up duplicates (e.g. several env saves in a row -> one deploy).
  */
 export async function enqueueJob(
-  ctx: ConsoleCtx,
+  ctx: Pick<ConsoleCtx, 'db'>,
   kind: PlatformJobKind,
   payload: Record<string, unknown>,
   requestedBy: string,
