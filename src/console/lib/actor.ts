@@ -23,15 +23,21 @@ export type ServiceCtx = Pick<ConsoleCtx, 'db' | 'redis' | 'ring' | 'github' | '
   env: Pick<ConsoleEnv, 'PLATFORM_BASE_DOMAIN' | 'CONSOLE_HOSTNAME' | 'PUBLIC_URL'>;
 };
 
-/** Append an audit row for a state-changing action (never with secret values). */
+/**
+ * Append an audit row for a state-changing action (never with secret values). `app` is the app
+ * slug, or the app itself: its id is then recorded too (details.app_id), so the history of a
+ * deleted app stays distinguishable from a newer app that reused its slug.
+ */
 export async function auditAs(
   ctx: Pick<ServiceCtx, 'db'>,
   who: Actor,
   action: string,
   details: Record<string, unknown> = {},
-  appSlug: string | null = null,
+  app: string | { slug: string; id: string } | null = null,
 ): Promise<void> {
-  const safe = redactObject({ ...details, ...(who.auditExtra ?? {}) }) as Record<string, unknown>;
+  const appSlug = app && typeof app === 'object' ? app.slug : app;
+  const appId = app && typeof app === 'object' ? { app_id: app.id } : {};
+  const safe = redactObject({ ...details, ...appId, ...(who.auditExtra ?? {}) }) as Record<string, unknown>;
   await ctx.db
     .insertInto('audit_log')
     .values({

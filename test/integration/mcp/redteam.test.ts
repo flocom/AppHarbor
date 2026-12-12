@@ -472,9 +472,9 @@ describe('MCP endpoint', () => {
   });
   afterAll(async () => client?.close());
 
-  it('exposes 39 tools; every sensitive one says it needs owner approval', async () => {
+  it('exposes 40 tools; every sensitive one says it needs owner approval', async () => {
     const { tools } = await client.listTools();
-    expect(tools).toHaveLength(39);
+    expect(tools).toHaveLength(40);
   });
 
   it('refuses JSON-RPC batches (one HTTP request = one rate-limited call)', async () => {

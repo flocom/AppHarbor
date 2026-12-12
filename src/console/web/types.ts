@@ -20,6 +20,8 @@ export interface Deployment {
   id: string;
   slug?: string;
   name?: string;
+  /** Dashboard: the deployment belongs to a deleted app (its slug may belong to another app). */
+  app_deleted?: boolean;
   commit_sha: string | null;
   commit_message: string | null;
   trigger: string;
@@ -58,6 +60,22 @@ export interface AppSummary {
   current_sha: string | null;
   current_since: string | null;
   last_deployment_status: string | null;
+}
+
+/** A deleted app that still reserves its slug (its data was kept, or its cleanup failed). */
+export interface DeletedApp {
+  id: string;
+  slug: string;
+  name: string;
+  hostname: string;
+  status: 'deleted';
+  deleted_at: string;
+  slug_reserved: true;
+  data_kept: { database: string | null; redis_keys: boolean | null };
+  deletion_in_progress: boolean;
+  last_delete_failed: boolean;
+  purge_available: boolean;
+  note: string;
 }
 
 export interface AppFull {

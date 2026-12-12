@@ -11,7 +11,11 @@
  *   rollback     { app_id, deployment_id }   redeploy the image of a previous deployment
  *   restart_app  { app_id }                  blue/green restart on the current image (applies env changes)
  *   delete_app   { app_id, drop_database? }  remove route, containers, network, images, Redis ACL;
- *                                            database + role (and Redis keys) only if drop_database
+ *                                            database + role (and Redis keys) only if drop_database;
+ *                                            then releases the slug if nothing named after it is
+ *                                            left (data included). Also the "purge" of a deleted app
+ *                                            that kept its data (drop_database true). Refused for an
+ *                                            app whose slug is already released.
  *   sync_repos   { app_id? }                 poll GitHub now (all auto_deploy apps, or one app)
  *
  * Job lifecycle: queued -> running -> done | failed (result.error) | cancelled (the console may set

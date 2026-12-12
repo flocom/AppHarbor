@@ -159,7 +159,11 @@ export function DashboardPage() {
                     {data.deployments.map((d) => (
                       <tr key={d.id}>
                         <td>
-                          <Link href={`/apps/${d.slug}/deployments`}>{d.name}</Link>
+                          {d.app_deleted ? (
+                            <span class="muted">{d.name} (deleted)</span>
+                          ) : (
+                            <Link href={`/apps/${d.slug}/deployments`}>{d.name}</Link>
+                          )}
                         </td>
                         <td>{shortSha(d.commit_sha)}</td>
                         <td>{d.trigger}</td>

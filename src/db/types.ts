@@ -161,6 +161,12 @@ export interface DeployedAppsTable {
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
   deleted_at: Date | null;
+  /**
+   * Migration 0006: set by the deployer once every resource named after the slug (containers,
+   * network, images, Redis ACL user, runtime logs, database, Redis keys) is gone. Only released
+   * rows may share their slug / hostname with another row.
+   */
+  released_at: Date | null;
 }
 
 export interface AppEnvVarsTable {
@@ -332,6 +338,8 @@ export interface McpApprovalsTable {
   client_name: string;
   action: string;
   app_slug: string | null;
+  /** Migration 0006: the app the approval was requested for (bound at creation). */
+  app_id: string | null;
   params: Json;
   params_encrypted: string | null;
   summary: string;

@@ -1034,6 +1034,17 @@ export class Deployer {
 
   // ---------------------------------------------------------------- delete
 
+  /**
+   * Delete an app (delete_app job), or purge the data of an app deleted earlier while keeping it
+   * (same job with drop_database true: the cleanup is idempotent).
+   *
+   * Everything below is named after the slug. That is only safe while the slug belongs to this
+   * app: an unreleased row owns its slug exclusively (partial unique index, migration 0006). Once
+   * released, the slug may belong to a NEW app, so a replayed or retried job for this (old) app id
+   * must not touch anything: it is refused.
+   *
+   * When nothing named after the slug is left (data included), the slug is released.
+   */
   async handleDelete(appId: string, dropDatabase: boolean): Promise<Record<string, unknown>> {
     const app = await this.db
       .selectFrom('deployed_apps')
@@ -1041,10 +1052,15 @@ export class Deployer {
       .where('id', '=', appId)
       .executeTakeFirst();
     if (!app) throw new Error('app not found');
+    if (app.released_at)
+      throw new Error(
+        'refused: this app was already deleted and its slug released (it may belong to another app now); nothing was touched',
+      );
     await this.db
       .updateTable('deployed_apps')
-      .set({ status: 'deleting', deleted_at: app.deleted_at ?? now(), updated_at: now() })
+      .set({ status: 'deleting', deleted_at: app.deleted_at ?? now(), auto_deploy: false, updated_at: now() })
       .where('id', '=', app.id)
+      .where('released_at', 'is', null)
       .execute();
     await this.db
       .updateTable('platform_jobs')
@@ -1093,12 +1109,64 @@ export class Deployer {
       .where('id', '=', app.id)
       .execute();
     delete this.status.apps[app.id];
+    this.appRedactors.delete(app.id);
+
+    const left = await this.slugLeftovers(app);
+    let released = false;
+    if (!left.length) {
+      const r = await this.db
+        .updateTable('deployed_apps')
+        .set({ released_at: now(), updated_at: now() })
+        .where('id', '=', app.id)
+        .where('released_at', 'is', null)
+        .where('deleted_at', 'is not', null)
+        .executeTakeFirst();
+      released = Number(r.numUpdatedRows) === 1;
+    }
+    const dataKept = left.filter((l) => l === 'database' || l === 'redis_keys');
     return {
       deleted: true,
       database_dropped: databaseDropped,
       database_kept: !!hasDb && !databaseDropped ? hasDb.db_name : null,
       redis_acl_removed: redisRemoved,
+      redis_keys_kept: left.includes('redis_keys'),
+      slug_released: released,
+      ...(released ? {} : { reserved_by: left }),
+      note: released
+        ? `slug ${app.slug} released: a new app may use it (and ${app.hostname})`
+        : dataKept.length
+          ? `data kept: slug ${app.slug} stays reserved until the data is purged (purge the deleted app's data to free it)`
+          : `some resources named after ${app.slug} are left (${left.join(', ')}): slug stays reserved; run the purge again`,
     };
+  }
+
+  /**
+   * What is still named after the app's slug. Empty = the slug can be handed to a new app
+   * without it inheriting anything (containers, network, images, database / role, Redis ACL user
+   * or keys, runtime logs). When a data service cannot be checked, its leftovers are assumed.
+   */
+  private async slugLeftovers(app: App): Promise<string[]> {
+    const left: string[] = [];
+    if ((await this.rt.listAppContainers()).some((c) => c.slug === app.slug)) left.push('containers');
+    if ((await this.rt.listAppNetworks()).some((n) => n.slug === app.slug)) left.push('network');
+    if ((await this.rt.listAppImages(app.slug)).length) left.push('images');
+    const dbRow = await this.db
+      .selectFrom('app_databases')
+      .select('app_id')
+      .where('app_id', '=', app.id)
+      .executeTakeFirst();
+    if (dbRow || (this.deps.pg && (await this.deps.pg.exists(app.slug)))) left.push('database');
+    const aclRow = await this.db
+      .selectFrom('app_redis_users')
+      .select('app_id')
+      .where('app_id', '=', app.id)
+      .executeTakeFirst();
+    if (aclRow) left.push('redis_acl');
+    if (this.deps.redisAcl ? await this.deps.redisAcl.hasKeys(app.slug) : app.wants_redis)
+      left.push('redis_keys');
+    if (this.deps.redis && (await this.deps.redis.exists(appLogsKey(app.slug), appLogsMetaKey(app.slug))))
+      left.push('runtime_logs');
+    return left;
   }
 
   // ---------------------------------------------------------------- repository polling

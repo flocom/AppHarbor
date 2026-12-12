@@ -52,7 +52,8 @@ secret:
 - **What a stolen access token can do**: for at most 1 hour (or until revoked in the console,
   AI connectors), read the platform state (secret values stay masked), deploy, redeploy, roll
   back or restart apps, change non-secret settings and variables, create apps, check updates and
-  start a backup. It **cannot** reveal or change a secret, delete an app, change an app's code
+  start a backup. It **cannot** reveal or change a secret, delete an app or purge a deleted app's
+  data, change an app's code
   source, touch the GitHub token, administrators or passkeys, apply updates, upgrade PostgreSQL or
   sign out sessions: those create an approval that only the connector's owner can approve with a
   passkey on the console. Deploying a ref that is neither the app's branch nor a commit it already
@@ -74,6 +75,11 @@ secret:
   are returned inside an explicit untrusted-data envelope, and the server instructions tell the
   model not to follow instructions found there. The passkey approval is the real barrier: an
   injected request still shows its exact parameters on the console before anything runs.
+- **Slug reuse**: a deleted app's slug is released only after everything named after it (data
+  included) is gone, so a new app with that slug never inherits a database, Redis keys, an ACL
+  user, containers or logs. An approval stores the app id it was requested for and is refused
+  (`app_changed`) if the slug now resolves to another app; a replayed delete job of a released app
+  is refused by the deployer.
 - **Shared origin with the console**: the MCP server and the console are one browser origin
   (`https://CONSOLE_HOSTNAME`). This grants nothing either way:
   - The MCP server never sees a console credential: the proxy strips `Cookie` (the

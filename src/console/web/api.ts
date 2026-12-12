@@ -134,6 +134,8 @@ const MESSAGES: Record<string, string> = {
   service_unavailable: 'A platform service (Redis) is unavailable right now. Try again in a moment.',
   console_not_configured: 'The console is not configured yet (see the server logs).',
   app_deleting: 'This app is being deleted.',
+  app_changed: 'The app this request was made for no longer exists under this slug.',
+  deletion_in_progress: 'A deletion of this app is already queued or running.',
   passkey_exists: 'This passkey is already registered.',
   too_many_env_vars: 'Too many environment variables (200 at most).',
   step_up_required: 'Confirm with your passkey to continue.',

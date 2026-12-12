@@ -767,7 +767,11 @@ function DeleteForm({ app, onDone }: { app: AppFull; onDone: () => void }) {
             drop_database: dropDb,
             ...(dropDb ? { confirm_drop: confirmDrop } : {}),
           });
-          toast(`Deletion of ${app.name} queued.`);
+          toast(
+            dropDb
+              ? `Deletion of ${app.name} queued.`
+              : `Deletion of ${app.name} queued. Data kept: the slug stays reserved until the data is purged.`,
+          );
           onDone();
           navigate('/apps');
         } catch (err) {
@@ -781,6 +785,10 @@ function DeleteForm({ app, onDone }: { app: AppFull; onDone: () => void }) {
         This stops <strong>{app.hostname}</strong> and deletes the app, its deployments and environment
         variables.
       </div>
+      <p class="muted small">
+        If you keep the data (database, Redis keys), the slug <strong>{app.slug}</strong> and its address stay
+        reserved until the data is purged (Apps, Deleted apps). Drop the data to free them for a new app.
+      </p>
       <Field label={`Type the slug “${app.slug}” to confirm`}>
         <input
           value={confirmSlug}
@@ -788,26 +796,22 @@ function DeleteForm({ app, onDone }: { app: AppFull; onDone: () => void }) {
           autoComplete="off"
         />
       </Field>
-      {app.wants_database && (
-        <>
-          <label class="check">
-            <input
-              type="checkbox"
-              checked={dropDb}
-              onChange={(e) => setDropDb((e.target as HTMLInputElement).checked)}
-            />
-            Also drop the app's database (irreversible, all data lost)
-          </label>
-          {dropDb && (
-            <Field label={`Type “${dropPhrase}” to confirm`}>
-              <input
-                value={confirmDrop}
-                onInput={(e) => setConfirmDrop((e.target as HTMLInputElement).value)}
-                autoComplete="off"
-              />
-            </Field>
-          )}
-        </>
+      <label class="check">
+        <input
+          type="checkbox"
+          checked={dropDb}
+          onChange={(e) => setDropDb((e.target as HTMLInputElement).checked)}
+        />
+        Also drop the app's data: database and Redis keys (irreversible, all data lost; frees the slug)
+      </label>
+      {dropDb && (
+        <Field label={`Type “${dropPhrase}” to confirm`}>
+          <input
+            value={confirmDrop}
+            onInput={(e) => setConfirmDrop((e.target as HTMLInputElement).value)}
+            autoComplete="off"
+          />
+        </Field>
       )}
       <div class="form-actions">
         <button type="button" class="btn" onClick={onDone}>

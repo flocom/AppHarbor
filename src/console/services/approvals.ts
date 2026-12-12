@@ -78,13 +78,23 @@ interface ActionDef<S extends z.ZodType> {
   /** One line shown to the owner in the console and to the MCP client. */
   summary: (p: z.infer<S>) => string;
   appSlug?: (p: z.infer<S>) => string | null;
-  /** Runs in the console after the owner approved; `who` is the MCP identity. */
+  /**
+   * For actions on an app: which app the slug designates when the request is made (default: the
+   * live app). Its id is stored with the approval, and the action only ever runs on that same app
+   * (a slug can be reused by a new app once the old one is deleted and its slug released).
+   */
+  targetsDeletedApp?: boolean;
+  /**
+   * Runs in the console after the owner approved; `who` is the MCP identity. `app` is the app
+   * the approval is bound to (slug + id), for actions with appSlug.
+   */
   execute: (
     ctx: ServiceCtx,
     who: Actor,
     p: z.infer<S>,
     approver: Approver,
     env: ExecEnv,
+    app: apps.AppRef,
   ) => Promise<ExecOutcome>;
 }
 
@@ -98,8 +108,8 @@ export const APPROVAL_ACTIONS = {
     schema: z.strictObject({ slug: slugParam, key: envKeyFormatSchema }),
     summary: (p) => `Reveal the value of ${p.key} of app ${p.slug} to the AI client (once, within 5 minutes)`,
     appSlug: (p) => p.slug,
-    execute: async (ctx, who, p) => {
-      const r = await apps.revealEnv(ctx, who, p.slug, p.key);
+    execute: async (ctx, who, p, _a, _e, app) => {
+      const r = await apps.revealEnv(ctx, who, app, p.key);
       return { result: { key: r.key, is_secret: r.is_secret }, secret: r.value };
     },
   }),
@@ -124,8 +134,8 @@ export const APPROVAL_ACTIONS = {
       return `Change environment variables of app ${p.slug}: ${parts.join('; ')} (then redeploy)${warn}`;
     },
     appSlug: (p) => p.slug,
-    execute: async (ctx, who, p) => ({
-      result: await apps.changeEnv(ctx, who, p.slug, p.change, { confirmed: true }),
+    execute: async (ctx, who, p, _a, _e, app) => ({
+      result: await apps.changeEnv(ctx, who, app, p.change, { confirmed: true }),
     }),
   }),
   'app.update': def({
@@ -135,8 +145,8 @@ export const APPROVAL_ACTIONS = {
         .map(([k, v]) => `${k}=${JSON.stringify(v)}`)
         .join(', ')}`,
     appSlug: (p) => p.slug,
-    execute: async (ctx, who, p) => ({
-      result: await apps.updateApp(ctx, who, p.slug, p.changes, { confirmed: true }),
+    execute: async (ctx, who, p, _a, _e, app) => ({
+      result: await apps.updateApp(ctx, who, app, p.changes, { confirmed: true }),
     }),
   }),
   'app.deploy_ref': def({
@@ -145,19 +155,34 @@ export const APPROVAL_ACTIONS = {
       `Deploy ${p.ref} on app ${p.slug} — not its branch nor a commit it already ran: ` +
       'this code will receive the app secrets',
     appSlug: (p) => p.slug,
-    execute: async (ctx, who, p) => ({ result: await apps.deployApp(ctx, who, p.slug, p.ref) }),
+    execute: async (ctx, who, p, _a, _e, app) => ({ result: await apps.deployApp(ctx, who, app, p.ref) }),
   }),
   'app.delete': def({
     schema: z.strictObject({ slug: slugParam, drop_database: z.boolean() }),
     summary: (p) =>
-      `DELETE app ${p.slug}${p.drop_database ? ' AND DROP ITS DATABASE (irreversible)' : ' (its database is kept)'}`,
+      `DELETE app ${p.slug}${
+        p.drop_database
+          ? ' AND DROP ITS DATA: database and Redis keys (irreversible; frees the slug)'
+          : ' (its database and Redis keys are kept: the slug stays reserved until that data is purged)'
+      }`,
     appSlug: (p) => p.slug,
-    execute: async (ctx, who, p) => ({
-      result: await apps.deleteApp(ctx, who, p.slug, {
+    execute: async (ctx, who, p, _a, _e, app) => ({
+      result: await apps.deleteApp(ctx, who, app, {
         confirm_slug: p.slug,
         drop_database: p.drop_database,
         confirm_drop: p.drop_database ? `DROP DATABASE ${p.slug}` : undefined,
       }),
+    }),
+  }),
+  'app.purge': def({
+    schema: z.strictObject({ slug: slugParam }),
+    summary: (p) =>
+      `PURGE THE DATA of the deleted app ${p.slug}: drop its database and role and delete its Redis keys ` +
+      '(irreversible), then free its slug for a new app',
+    appSlug: (p) => p.slug,
+    targetsDeletedApp: true,
+    execute: async (ctx, who, p, _a, _e, app) => ({
+      result: await apps.purgeDeletedApp(ctx, who, app, { confirm_slug: p.slug }),
     }),
   }),
   'github.set_token': def({
@@ -288,6 +313,11 @@ export async function createApproval(
       issues: parsed.error.issues.slice(0, 20).map((i) => ({ path: i.path.join('.'), message: i.message })),
     });
   const params = parsed.data;
+  const slug = d.appSlug?.(params) ?? null;
+  // Bind the approval to the app the slug designates NOW (404 if there is none).
+  const appId = slug
+    ? (d.targetsDeletedApp ? await apps.getDeletedApp(ctx, slug) : await apps.getApp(ctx, slug)).id
+    : null;
   const pending = await ctx.db
     .selectFrom('mcp_approvals')
     .select((eb) => eb.fn.countAll<number>().as('n'))
@@ -305,7 +335,8 @@ export async function createApproval(
       user_id: req.userId,
       client_name: req.clientName,
       action,
-      app_slug: d.appSlug?.(params) ?? null,
+      app_slug: slug,
+      app_id: appId,
       params: JSON.stringify(masked),
       summary: cleanSummary(d.summary(params)),
       created_at: now,
@@ -325,7 +356,7 @@ export async function createApproval(
     who,
     'mcp.approval_requested',
     { approval: row.id, action },
-    d.appSlug?.(params) ?? null,
+    slug && appId ? { slug, id: appId } : null,
   );
   return { id: row.id, expires_at: row.expires_at, summary: cleanSummary(d.summary(params)) };
 }
@@ -361,6 +392,7 @@ const LIST_COLUMNS = [
   'a.client_name',
   'a.action',
   'a.app_slug',
+  'a.app_id',
   'a.params',
   'a.summary',
   'a.status',
@@ -466,7 +498,16 @@ export async function approveAndExecute(
     .where('status', '=', 'pending')
     .where('expires_at', '>', now)
     .where('user_id', '=', approver.userId)
-    .returning(['id', 'action', 'params', 'params_encrypted', 'client_name', 'grant_id', 'app_slug'])
+    .returning([
+      'id',
+      'action',
+      'params',
+      'params_encrypted',
+      'client_name',
+      'grant_id',
+      'app_slug',
+      'app_id',
+    ])
     .executeTakeFirst();
   if (!claimed) {
     const cur = await ctx.db
@@ -506,7 +547,18 @@ export async function approveAndExecute(
       : claimed.params;
     const parsed = d.schema.safeParse(raw);
     if (!parsed.success) fail(400, 'invalid_input');
-    outcome = await d.execute(ctx, who, parsed.data, approver, env);
+    // An app action runs only on the app it was requested for: same slug AND same id (the
+    // service functions refuse with 409 app_changed if the slug now resolves to another app).
+    const slug = d.appSlug?.(parsed.data) ?? null;
+    let app: apps.AppRef = '';
+    if (slug !== null) {
+      if (!claimed.app_id || slug !== claimed.app_slug)
+        fail(409, 'app_changed', {
+          reason: 'This request is not bound to an app id (made before an update): ask for it again.',
+        });
+      app = { slug, id: claimed.app_id };
+    }
+    outcome = await d.execute(ctx, who, parsed.data, approver, env, app);
   } catch (e) {
     if (!(e instanceof HTTPException)) {
       await ctx.db
@@ -536,7 +588,7 @@ export async function approveAndExecute(
       approverActor,
       'mcp.approval_failed',
       { approval: id, action: claimed.action, error: result.error },
-      claimed.app_slug,
+      auditApp(claimed),
     );
     return { status: 'failed', result };
   }
@@ -559,10 +611,13 @@ export async function approveAndExecute(
     approverActor,
     'mcp.approval_approved',
     { approval: id, action: claimed.action },
-    claimed.app_slug,
+    auditApp(claimed),
   );
   return { status: 'executed', result, ...(outcome.consoleOnly ? { consoleOnly: outcome.consoleOnly } : {}) };
 }
+
+const auditApp = (r: { app_slug: string | null; app_id: string | null }) =>
+  r.app_slug && r.app_id ? { slug: r.app_slug, id: r.app_id } : r.app_slug;
 
 function redactObjectShallow(body: Record<string, unknown>) {
   const { error: _e, ...rest } = body;
@@ -578,7 +633,7 @@ export async function rejectApproval(ctx: ServiceCtx, who: Actor, userId: string
     .set({ status: 'rejected', decided_by: userId, decided_at: now, params_encrypted: null })
     .where('id', '=', id)
     .where('status', '=', 'pending')
-    .returning(['action', 'app_slug'])
+    .returning(['action', 'app_slug', 'app_id'])
     .executeTakeFirst();
   if (!r) {
     const cur = await ctx.db
@@ -589,7 +644,7 @@ export async function rejectApproval(ctx: ServiceCtx, who: Actor, userId: string
     if (!cur) fail(404, 'not_found');
     fail(409, 'approval_not_pending', { status: effectiveStatus(cur, now) });
   }
-  await auditAs(ctx, who, 'mcp.approval_rejected', { approval: id, action: r.action }, r.app_slug);
+  await auditAs(ctx, who, 'mcp.approval_rejected', { approval: id, action: r.action }, auditApp(r));
   return { ok: true as const };
 }
 

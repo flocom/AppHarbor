@@ -781,14 +781,14 @@ The console **never touches Docker or the host**. It only reads and writes datab
 
 ### Pages
 
-| Page          | What it does                                                                                                                                                                                                                         |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Dashboard     | Alerts (failed deploys, unhealthy or stale components, old backup, GitHub token, **update available**), app counts, components, recent deployments and activity.                                                                     |
-| Apps          | Deployed apps: create from a repository picker, deploy / redeploy / restart, deployments with build logs, live logs, environment variables (secrets encrypted at rest, reveal needs a passkey), settings, typed-confirmation delete. |
-| Built-in apps | Apps served by app-host from `apps/`: shops, plans, usage and quotas.                                                                                                                                                                |
-| Platform      | **Updates** (see below), components, backups ("Backup now"), PostgreSQL major upgrade (typed confirmation), job queue.                                                                                                               |
-| Settings      | GitHub token (validated against GitHub, never shown again), my passkeys, my sessions, administrators (invite with a one-time link).                                                                                                  |
-| Audit log     | Every state change with actor, IP and time. Secret values never appear.                                                                                                                                                              |
+| Page          | What it does                                                                                                                                                                                                                                                                                              |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Dashboard     | Alerts (failed deploys, unhealthy or stale components, old backup, GitHub token, **update available**), app counts, components, recent deployments and activity.                                                                                                                                          |
+| Apps          | Deployed apps: create from a repository picker, deploy / redeploy / restart, deployments with build logs, live logs, environment variables (secrets encrypted at rest, reveal needs a passkey), settings, typed-confirmation delete; deleted apps that kept their data (slug reserved) with _Purge data_. |
+| Built-in apps | Apps served by app-host from `apps/`: shops, plans, usage and quotas.                                                                                                                                                                                                                                     |
+| Platform      | **Updates** (see below), components, backups ("Backup now"), PostgreSQL major upgrade (typed confirmation), job queue.                                                                                                                                                                                    |
+| Settings      | GitHub token (validated against GitHub, never shown again), my passkeys, my sessions, administrators (invite with a one-time link).                                                                                                                                                                       |
+| Audit log     | Every state change with actor, IP and time. Secret values never appear.                                                                                                                                                                                                                                   |
 
 ### Manual Docker stack updates
 
@@ -885,12 +885,12 @@ The OAuth issuer and the resource are both `https://CONSOLE_HOSTNAME/mcp` (a pat
 
 ### Tools
 
-| Kind                                | Tools                                                                                                                                                                                                                                                                                                                                   |
-| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Read                                | `get_platform_overview`, `list_apps`, `get_app`, `list_deployments`, `get_build_logs`, `get_runtime_logs`, `list_env_vars` (secret values masked), `list_jobs`, `search_audit_log`, `get_update_status`, `get_github_status`, `list_github_repos`, `list_admins`, `list_my_passkeys`, `list_approvals`, `get_approval_result`           |
-| Act directly                        | `create_app`, `deploy_app`, `redeploy_app`, `rollback_app`, `restart_app`, `check_updates`, `run_backup`, `sync_repos`, `check_github_token`                                                                                                                                                                                            |
-| Approval needed only in some cases  | `update_app` (when the code source changes: branch, root directory, build mode, Dockerfile path), `change_env_vars` (when a secret variable is set or deleted, or a runtime variable such as `NODE_OPTIONS`, `LD_PRELOAD` or `HTTPS_PROXY` is set), `deploy_app` (when the ref is neither the app's branch nor a commit it already ran) |
-| **Always needs a passkey approval** | `delete_app`, `reveal_env_var`, `apply_updates`, `upgrade_postgres`, `set_github_token`, `remove_github_token`, `invite_admin`, `disable_admin`, `enable_admin`, `rename_passkey`, `remove_passkey`, `sign_out_other_sessions`                                                                                                          |
+| Kind                                | Tools                                                                                                                                                                                                                                                                                                                                                                                    |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Read                                | `get_platform_overview`, `list_apps` (`deleted: true`: deleted apps still reserving their slug), `get_app`, `list_deployments`, `get_build_logs`, `get_runtime_logs`, `list_env_vars` (secret values masked), `list_jobs`, `search_audit_log`, `get_update_status`, `get_github_status`, `list_github_repos`, `list_admins`, `list_my_passkeys`, `list_approvals`, `get_approval_result` |
+| Act directly                        | `create_app`, `deploy_app`, `redeploy_app`, `rollback_app`, `restart_app`, `check_updates`, `run_backup`, `sync_repos`, `check_github_token`                                                                                                                                                                                                                                             |
+| Approval needed only in some cases  | `update_app` (when the code source changes: branch, root directory, build mode, Dockerfile path), `change_env_vars` (when a secret variable is set or deleted, or a runtime variable such as `NODE_OPTIONS`, `LD_PRELOAD` or `HTTPS_PROXY` is set), `deploy_app` (when the ref is neither the app's branch nor a commit it already ran)                                                  |
+| **Always needs a passkey approval** | `delete_app` (dropping the data frees the slug), `purge_deleted_app` (drop a deleted app's kept data, free its slug), `reveal_env_var`, `apply_updates`, `upgrade_postgres`, `set_github_token`, `remove_github_token`, `invite_admin`, `disable_admin`, `enable_admin`, `rename_passkey`, `remove_passkey`, `sign_out_other_sessions`                                                   |
 
 `apply_updates` always needs approval (with or without `override_pause`). There is no tool to read a GitHub token or to export secrets in bulk.
 
@@ -973,6 +973,29 @@ redirect URL.
 Each push to the branch deploys automatically (`auto_deploy`); the console can also deploy a
 branch/sha, roll back to any previous deployment still having its image, restart (same image,
 blue/green), or delete (soft delete; the database is kept unless _drop database_ is ticked).
+
+**Deleting an app and reusing its slug.** A deleted app's history (deployments, logs, audit) stays
+attached to its id. Its slug and hostname (`<slug>.<PLATFORM_BASE_DOMAIN>`) are **released** once
+the deployer has removed everything named after the slug: containers, network, images, Redis ACL
+user, runtime logs **and the data** (database + role dropped, Redis keys `app:<slug>:*` deleted).
+So:
+
+- delete with _drop data_ ticked (MCP: `delete_app` with `drop_database: true`): the slug is
+  released when the deletion finishes; you can create a new app with the same slug right away.
+  It starts from scratch (new id, new database and Redis credentials, no env vars, no history).
+- delete keeping the data: the slug **stays reserved** (a new app would otherwise inherit the old
+  database and keys). The job result says `data kept: slug … stays reserved until the data is
+purged`; creating that slug answers `409 slug_taken` with the reason. The deleted app is listed
+  under _Apps → Deleted apps_ (MCP: `list_apps` with `deleted: true`, `get_app`) with what it kept.
+  _Purge data_ (passkey step-up; MCP: `purge_deleted_app`, owner approval) drops the database +
+  role and the Redis keys, then releases the slug.
+
+Anything decided for the old app can never reach a new app with the same slug: a replayed delete
+job of a released app is refused, and an MCP approval is bound to the app id it was requested for
+(it fails with `app_changed` if the slug now belongs to another app). Apps deleted before this
+version are released automatically by migration `0006` only when provably clean: a finished
+`delete_app` job with `drop_database: true` whose result says `deleted`, no database record, no
+Redis ACL user record and no current deployment. The others stay reserved until purged.
 A deploy that fails to build or to become healthy leaves the current version serving. Build and
 deploy logs (secrets redacted: token, every app secret value, generated passwords) are in the
 console; runtime logs (last 500 lines, redacted) are refreshed every 15 s.

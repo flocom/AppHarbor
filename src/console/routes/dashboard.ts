@@ -9,10 +9,18 @@ export function dashboardRoutes(ctx: ConsoleCtx) {
   r.get('/dashboard', async (c) => c.json(await dashboard(ctx)));
 
   r.get('/audit', async (c) => {
-    const { actor, action, app, before, q, limit } = c.req.query();
+    const { actor, action, app, app_id, before, q, limit } = c.req.query();
     const n = limit === undefined ? undefined : Number(limit);
     return c.json(
-      await searchAudit(ctx, { actor, action, app, before, q, limit: Number.isFinite(n) ? n : undefined }),
+      await searchAudit(ctx, {
+        actor,
+        action,
+        app,
+        app_id,
+        before,
+        q,
+        limit: Number.isFinite(n) ? n : undefined,
+      }),
     );
   });
 

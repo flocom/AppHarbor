@@ -654,8 +654,13 @@ describe('data provisioning (real PostgreSQL / Redis)', () => {
         .where('app_id', '=', x.id)
         .executeTakeFirstOrThrow();
       expect(row.password_encrypted).not.toContain(new URL(ux).password);
+      // exists() is what decides whether a deleted app's slug may be released.
+      expect(await prov.exists('prov-x')).toBe(true);
+      expect(await prov.exists('prov-nope')).toBe(false);
       await prov.drop(x.id, x.slug);
       await prov.drop(y.id, y.slug);
+      expect(await prov.exists('prov-x')).toBe(false);
+      expect(await prov.exists('prov-y')).toBe(false);
       const left = await sql<{
         n: number;
       }>`select count(*)::int as n from pg_database where datname in ('app_prov_x','app_prov_y')`.execute(db);
@@ -701,8 +706,22 @@ describe('data provisioning (real PostgreSQL / Redis)', () => {
     } finally {
       r.disconnect();
     }
+    // Keys survive a removal that keeps the data (the slug then stays reserved).
+    expect(await acl.hasKeys('acl-z')).toBe(true);
+    expect(await acl.hasKeys('acl-y')).toBe(false);
+    await acl.remove(z.id, z.slug, false);
+    expect(await acl.hasKeys('acl-z')).toBe(true);
     await acl.remove(z.id, z.slug, true);
-    expect(await redis.exists(`${prefix}k`)).toBe(0);
+    expect(await acl.hasKeys('acl-z')).toBe(false);
+    // Apps write to database 0 (their URL names none, SELECT is denied), whatever the platform uses.
+    const u0 = new URL(REDIS_URL);
+    u0.pathname = '/0';
+    const r0 = createRedis(u0.toString());
+    try {
+      expect(await r0.exists(`${prefix}k`)).toBe(0);
+    } finally {
+      r0.disconnect();
+    }
     expect(await redis.call('ACL', 'GETUSER', 'app_acl-z')).toBeNull();
   });
 });

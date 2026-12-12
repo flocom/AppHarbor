@@ -19,6 +19,8 @@ const newPassword = () => randomBytes(32).toString('base64url');
 export interface PgProvisioner {
   ensure(appId: string, slug: string): Promise<{ url: string }>;
   drop(appId: string, slug: string): Promise<void>;
+  /** True while a database or a role named after the slug exists in the cluster. */
+  exists(slug: string): Promise<boolean>;
   /** Warnings about the cluster configuration (shown on the console). */
   audit(): Promise<string[]>;
   close(): Promise<void>;
@@ -28,6 +30,8 @@ export interface RedisProvisioner {
   ensure(appId: string, slug: string): Promise<{ url: string; prefix: string }>;
   /** Remove the ACL user everywhere; optionally delete the app's keys. */
   remove(appId: string, slug: string, deleteKeys: boolean): Promise<void>;
+  /** True while at least one key under the app prefix (app:<slug>:) exists. */
+  hasKeys(slug: string): Promise<boolean>;
   /** Re-apply every stored ACL user on every node (nodes restart / failover). */
   reapplyAll(): Promise<void>;
   close(): Promise<void>;
@@ -184,6 +188,16 @@ export class PostgresProvisioner implements PgProvisioner {
     await this.db.deleteFrom('app_databases').where('app_id', '=', appId).execute();
   }
 
+  async exists(slug: string): Promise<boolean> {
+    const name = appDbIdentifier(slug);
+    if (!IDENT_RE.test(name)) throw new Error('invalid database identifier');
+    const r = await this.pool.query(
+      'SELECT 1 FROM pg_database WHERE datname = $1 UNION ALL SELECT 1 FROM pg_roles WHERE rolname = $1',
+      [name],
+    );
+    return (r.rowCount ?? 0) > 0;
+  }
+
   async audit(): Promise<string[]> {
     const warnings: string[] = [];
     if (this.groupWarning) warnings.push(this.groupWarning);
@@ -234,7 +248,7 @@ export class RedisAclProvisioner implements RedisProvisioner {
   private readonly username: string | undefined;
   private readonly password: string | undefined;
   private readonly tls: boolean;
-  private readonly master: { host: string; port: number; db: number };
+  private readonly master: { host: string; port: number };
 
   constructor(
     private readonly db: DB,
@@ -250,7 +264,9 @@ export class RedisAclProvisioner implements RedisProvisioner {
     this.username = u.username ? decodeURIComponent(u.username) : undefined;
     this.password = u.password ? decodeURIComponent(u.password) : undefined;
     this.tls = u.protocol === 'rediss:';
-    this.master = { host: u.hostname, port: Number(u.port || 6379), db: Number(u.pathname.slice(1) || 0) };
+    // Apps' keys always live in database 0 (their REDIS_URL names no database and SELECT / MOVE
+    // are denied by their ACL), whatever database the platform itself uses: key scans run there.
+    this.master = { host: u.hostname, port: Number(u.port || 6379) };
     this.targets = parseRedisNodes(opts.nodes, opts.redisUrl);
   }
 
@@ -343,7 +359,6 @@ export class RedisAclProvisioner implements RedisProvisioner {
       const r = this.connect({ host: this.master.host, port: this.master.port });
       try {
         await r.connect();
-        if (this.master.db) await r.select(this.master.db);
         let cursor = '0';
         do {
           const [next, keys] = (await r.scan(
@@ -369,11 +384,39 @@ export class RedisAclProvisioner implements RedisProvisioner {
     await this.db.deleteFrom('app_redis_users').where('app_id', '=', appId).execute();
   }
 
+  async hasKeys(slug: string): Promise<boolean> {
+    const r = this.connect({ host: this.master.host, port: this.master.port });
+    try {
+      await r.connect();
+      let cursor = '0';
+      do {
+        const [next, keys] = (await r.scan(
+          cursor,
+          'MATCH',
+          `${appRedisKeyPrefix(slug)}*`,
+          'COUNT',
+          1000,
+        )) as [string, string[]];
+        if (keys.length) return true;
+        cursor = next;
+      } while (cursor !== '0');
+      return false;
+    } finally {
+      r.disconnect();
+    }
+  }
+
+  /**
+   * Only apps that are not deleted: a deleted app's ACL user must never come back (its slug may
+   * even belong to another app once released; the username is derived from the slug).
+   */
   async reapplyAll(): Promise<void> {
     const rows = await this.db
       .selectFrom('app_redis_users')
       .innerJoin('deployed_apps', 'deployed_apps.id', 'app_redis_users.app_id')
       .select(['app_redis_users.app_id', 'app_redis_users.password_encrypted', 'deployed_apps.slug'])
+      .where('deployed_apps.deleted_at', 'is', null)
+      .where('deployed_apps.released_at', 'is', null)
       .execute();
     for (const row of rows)
       await this.apply(row.slug, decrypt(this.ring, row.password_encrypted, appRedisAad(row.app_id)));

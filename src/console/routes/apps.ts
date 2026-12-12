@@ -33,7 +33,10 @@ export function appRoutes(ctx: ConsoleCtx) {
   const stepUp = requireStepUp(ctx);
   const slugOf = (c: C) => c.req.param('slug') ?? '';
 
-  r.get('/', async (c) => c.json(await apps.listApps(ctx)));
+  // ?deleted=1: deleted apps whose slug is still reserved (data kept), with their purge state.
+  r.get('/', async (c) =>
+    c.json(c.req.query('deleted') === '1' ? await apps.listDeletedApps(ctx) : await apps.listApps(ctx)),
+  );
 
   r.post('/', async (c) => {
     const input = await body(c, createAppSchema);
@@ -102,6 +105,13 @@ export function appRoutes(ctx: ConsoleCtx) {
     await apps.getApp(ctx, slugOf(c));
     const input = await body(c, deleteAppSchema);
     return c.json(await apps.deleteApp(ctx, actorFromRequest(c), slugOf(c), input), 202);
+  });
+
+  // Purge the data of a deleted app (database, Redis keys) and free its slug: passkey step-up.
+  r.post('/:slug/purge', stepUp, async (c) => {
+    await apps.getDeletedApp(ctx, slugOf(c));
+    const input = await body(c, z.object({ confirm_slug: z.string().max(100) }));
+    return c.json(await apps.purgeDeletedApp(ctx, actorFromRequest(c), slugOf(c), input), 202);
   });
 
   // ---- environment variables ----

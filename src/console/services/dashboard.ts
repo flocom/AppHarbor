@@ -1,6 +1,6 @@
 import { sql } from 'kysely';
 import type { ServiceCtx } from '../lib/actor.js';
-import { fail } from '../lib/http.js';
+import { UUID_RE, fail } from '../lib/http.js';
 import { redactObject } from '../lib/redact.js';
 import { computeAlerts } from '../lib/status.js';
 import { hasUpdate } from '../lib/updates.js';
@@ -25,6 +25,8 @@ export async function dashboard(ctx: ServiceCtx) {
         'd.id',
         'a.slug',
         'a.name',
+        // A deleted app's deployments stay its own: never link them to a newer app with its slug.
+        sql<boolean>`a.deleted_at is not null`.as('app_deleted'),
         'd.commit_sha',
         'd.commit_message',
         'd.trigger',
@@ -76,6 +78,8 @@ export interface AuditFilters {
   actor?: string | undefined;
   action?: string | undefined;
   app?: string | undefined;
+  /** One app instance: a slug can be reused after a deletion, its id never is. */
+  app_id?: string | undefined;
   before?: string | undefined;
   q?: string | undefined;
 }
@@ -91,6 +95,10 @@ export async function searchAudit(ctx: ServiceCtx, f: AuditFilters = {}) {
   if (f.actor) query = query.where('actor', 'ilike', like(f.actor));
   if (f.action) query = query.where('action', 'ilike', like(f.action));
   if (f.app) query = query.where('app_slug', '=', f.app.slice(0, 64));
+  if (f.app_id) {
+    if (!UUID_RE.test(f.app_id)) fail(400, 'invalid_input');
+    query = query.where(sql<string>`details->>'app_id'`, '=', f.app_id);
+  }
   if (f.q) query = query.where(sql<string>`details::text`, 'ilike', like(f.q));
   const rows = await query.execute();
   return rows.map((a) => ({ ...a, details: redactObject(a.details) }));
