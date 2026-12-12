@@ -17,6 +17,7 @@
 #   Cloudflare ─► cloudflared-1/2 ─► proxy (Caddy ×2: proxy, proxy-2; DNS name `proxy`) [edge]
 #                                      ├─► app-host-blue/green  (Host = PUBLIC_URL)
 #                                      ├─► console:3100         (Host = CONSOLE_HOSTNAME)
+#                                      ├─► mcp:3200             (Host = MCP_HOSTNAME)
 #                                      └─► appharbor-app-<slug>-<color> (Host = <slug>.<PLATFORM_BASE_DOMAIN>)
 #                                           one network per app (appnet-<slug>), created by the deployer
 #   app-host, worker, console, deployer ── [platform] ──► haproxy-1/2 (DNS: pg, pg-replica, redis)
@@ -271,6 +272,8 @@ x-proxy: &proxy
     # Host of the app-host (PUBLIC_URL); other hosts: console, deployed apps, or 404.
     PUBLIC_URL: ${PUBLIC_URL:-}
     CONSOLE_HOSTNAME: ${CONSOLE_HOSTNAME:-}
+    # Default mcp.<PLATFORM_BASE_DOMAIN>, as the mcp service itself.
+    MCP_HOSTNAME: ${MCP_HOSTNAME:-mcp.${PLATFORM_BASE_DOMAIN:-invalid}}
     APPS_NETWORK_POOL: ${APPS_NETWORK_POOL:-10.213.0.0/16}
     APPS_MAX_BODY_SIZE: ${APPS_MAX_BODY_SIZE:-16MB}
   volumes:
@@ -370,7 +373,8 @@ services:
       APP_HOST_INSTANCES: ${APP_HOST_INSTANCES:-2}
       PG_NODE_COUNT: 2
       REDIS_NODE_COUNT: 2
-      # The deployer, docker-guard and the admin console are accounted for by the budget itself;
+      # The deployer, docker-guard, the admin console and the MCP server are accounted for by the
+      # budget itself;
       # this reserves MORE memory (MB) for anything else you run in the slice.
       PLATFORM_EXTRA_RESERVED_MB: ${PLATFORM_EXTRA_RESERVED_MB:-0}
       REDIS_NODES: redis:6381,redis:6382
@@ -853,6 +857,7 @@ services:
       CONSOLE_RATE_LIMIT_PER_MINUTE: ${CONSOLE_RATE_LIMIT_PER_MINUTE:-300}
       CONSOLE_LOGIN_RATE_LIMIT_PER_MINUTE: ${CONSOLE_LOGIN_RATE_LIMIT_PER_MINUTE:-20}
       CONSOLE_PG_POOL_MAX: ${CONSOLE_PG_POOL_MAX:-3}
+      MCP_GRANT_TTL_DAYS: ${MCP_GRANT_TTL_DAYS:-30}
     volumes:
       - budget:/run/budget:ro
     tmpfs:
@@ -884,6 +889,75 @@ services:
         reservations:
           memory: 48M
 
+  # ===========================================================================
+  # Remote MCP server (src/mcp): lets the owner control the platform from claude.ai (custom
+  # connector). Public hostname MCP_HOSTNAME -> http://proxy:8080 -> mcp:3200; deliberately NOT
+  # behind Cloudflare Access (claude.ai's servers call it), so it authenticates everything itself:
+  # OAuth 2.1 (PKCE, DCR restricted to MCP_ALLOWED_REDIRECT_URIS) whose consent is given in the
+  # console (Access + passkey); hashed, resource-bound bearer tokens; per-grant rate limits.
+  # Like the console it never touches Docker: it reads the database and enqueues platform_jobs;
+  # sensitive actions become approvals the owner confirms with a passkey in the console.
+  # Same image, role `mcp` (heap MCP_MAX_OLD_SPACE_MB from budget.env, pool MCP_PG_POOL_MAX).
+  # With an invalid configuration it refuses to start (nothing depends on it).
+  # ===========================================================================
+  mcp:
+    <<: [*app-image, *hardening]
+    command: ['mcp']
+    init: true
+    environment:
+      NODE_ENV: production
+      SERVICE_NAME: mcp
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      MCP_PORT: '3200'
+      MCP_HOSTNAME: ${MCP_HOSTNAME:-mcp.${PLATFORM_BASE_DOMAIN:-invalid}}
+      CONSOLE_HOSTNAME: ${CONSOLE_HOSTNAME:-}
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      PLATFORM_BASE_DOMAIN: ${PLATFORM_BASE_DOMAIN:-}
+      DATABASE_URL: postgres://apphost:${POSTGRES_PASSWORD}@pg:5432/apphost
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      TOKEN_ENCRYPTION_KEYS: ${TOKEN_ENCRYPTION_KEYS:?TOKEN_ENCRYPTION_KEYS must be set in .env}
+      PG_RETRY_WINDOW_MS: ${PG_RETRY_WINDOW_MS:-30000}
+      MCP_PG_POOL_MAX: ${MCP_PG_POOL_MAX:-3}
+      MCP_ALLOWED_REDIRECT_URIS: ${MCP_ALLOWED_REDIRECT_URIS:-}
+      MCP_ALLOWED_ORIGINS: ${MCP_ALLOWED_ORIGINS:-}
+      MCP_ACCESS_TOKEN_TTL: ${MCP_ACCESS_TOKEN_TTL:-3600}
+      MCP_GRANT_TTL_DAYS: ${MCP_GRANT_TTL_DAYS:-30}
+      MCP_MAX_CLIENTS: ${MCP_MAX_CLIENTS:-50}
+      MCP_RATE_LIMIT_PER_MINUTE: ${MCP_RATE_LIMIT_PER_MINUTE:-120}
+      MCP_OAUTH_RATE_LIMIT_PER_MINUTE: ${MCP_OAUTH_RATE_LIMIT_PER_MINUTE:-30}
+      MCP_IP_RATE_LIMIT_PER_MINUTE: ${MCP_IP_RATE_LIMIT_PER_MINUTE:-600}
+    volumes:
+      - budget:/run/budget:ro
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    # platform: HAProxy (pg, redis). edge: reachable by the proxies + egress to api.github.com.
+    networks: [platform, edge]
+    depends_on:
+      app-host-blue:
+        condition: service_healthy
+    stop_grace_period: 30s
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3200/healthz',{signal:AbortSignal.timeout(3000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
+      interval: 10s
+      timeout: 4s
+      retries: 3
+      start_period: 30s
+      start_interval: 2s
+    restart: unless-stopped
+    oom_score_adj: 600
+    deploy:
+      resources:
+        # Hard ceilings (heap <= 128 MB): a runaway request cannot starve the control plane.
+        limits:
+          memory: 320M
+          pids: 128
+        reservations:
+          memory: 48M
+
   cloudflared-1:
     <<: *cloudflared
     hostname: cloudflared-1
@@ -899,7 +973,7 @@ networks:
   # etcd and the Patroni nodes only.
   dcs:
     internal: true
-  # HAProxy <-> platform services (app-host, worker, deployer, console).
+  # HAProxy <-> platform services (app-host, worker, deployer, console, mcp).
   platform:
     internal: true
   # Egress (Shopify APIs, Cloudflare edge) and the cloudflared -> proxy -> app-host / console hops.

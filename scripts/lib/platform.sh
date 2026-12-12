@@ -40,9 +40,9 @@ declare -A COMP_TRACK=(
 declare -A COMP_VERSION_ENV=(
   [haproxy]=HAPROXY_VERSION [redis]=REDIS_VERSION [postgres]=PG_VERSION [proxy]=CADDY_VERSION
 )
-# Image services of the app tier (APP_IMAGE, or their own image for deployer/console).
-APP_COMPONENTS=(app-host worker deployer console)
-declare -A APP_SERVICES=([app-host]='app-host-blue app-host-green' [worker]='worker' [deployer]='deployer' [console]='console')
+# Image services of the app tier (APP_IMAGE, or their own image for deployer/console/mcp).
+APP_COMPONENTS=(app-host worker deployer console mcp)
+declare -A APP_SERVICES=([app-host]='app-host-blue app-host-green' [worker]='worker' [deployer]='deployer' [console]='console' [mcp]='mcp')
 ALL_COMPONENTS=("${APP_COMPONENTS[@]}" "${PLATFORM_COMPONENTS[@]}")
 
 # ---------------------------------------------------------------------------------------------
@@ -564,7 +564,7 @@ fetch_image() {
   [[ -n $(image_id "$ref") ]]
 }
 
-# Services of the deployer / console components that do not use APP_IMAGE (own image, e.g.
+# Services of the deployer / console / mcp components that do not use APP_IMAGE (own image, e.g.
 # docker-guard): pull the tag, recreate when the image or the compose definition changed, wait
 # healthy; on failure the previous image is put back under the tag and the service recreated.
 # own_image_update CHECK_ONLY COMP:SVC...

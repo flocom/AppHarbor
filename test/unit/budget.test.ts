@@ -42,10 +42,17 @@ describe('resource budget', () => {
     const three = computeBudget({ ...REF, pgNodes: 3 });
     expect(three.PLATFORM_MEM_MB - b.PLATFORM_MEM_MB).toBe(b.PG_NODE_MEM_MB + 64);
     expect(three.APPS_MEM_BUDGET_MB).toBe(b.APPS_MEM_BUDGET_MB - (b.PG_NODE_MEM_MB + 64));
-    // The control plane (deployer, console, docker-guard) is accounted for: heaps + Node base.
+    // The control plane (deployer, console, MCP server, docker-guard) is accounted for: heaps +
+    // Node base.
     expect(b.DEPLOYER_MAX_OLD_SPACE_MB).toBe(256);
     expect(b.CONSOLE_MAX_OLD_SPACE_MB).toBe(128);
-    const control = b.DEPLOYER_MAX_OLD_SPACE_MB + b.CONSOLE_MAX_OLD_SPACE_MB + DOCKER_GUARD_HEAP_MB + 3 * 48;
+    expect(b.MCP_MAX_OLD_SPACE_MB).toBe(128);
+    const control =
+      b.DEPLOYER_MAX_OLD_SPACE_MB +
+      b.CONSOLE_MAX_OLD_SPACE_MB +
+      b.MCP_MAX_OLD_SPACE_MB +
+      DOCKER_GUARD_HEAP_MB +
+      4 * 48;
     expect(b.PLATFORM_MEM_MB).toBeGreaterThan(lowerBound + control);
     // An extra reservation (other things in the slice) comes out of the apps' share.
     const extra = computeBudget({ ...REF, extraReservedMb: 256 });
@@ -54,6 +61,7 @@ describe('resource budget', () => {
     const small = computeBudget({ hostMemBytes: 4 * GB, hostCpus: 2, memoryPercent: 40, cpuPercent: 50 });
     expect(small.DEPLOYER_MAX_OLD_SPACE_MB).toBe(128);
     expect(small.CONSOLE_MAX_OLD_SPACE_MB).toBe(96);
+    expect(small.MCP_MAX_OLD_SPACE_MB).toBe(96);
   });
 
   it('never returns a negative app budget', () => {

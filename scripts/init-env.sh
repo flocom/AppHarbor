@@ -4,10 +4,11 @@
 #
 #   scripts/init-env.sh [--domain DOMAIN] [--env-file PATH]
 #
-# - --domain example.com fills in the three hostnames from ONE domain (only those still unset):
+# - --domain example.com fills in the four hostnames from ONE domain (only those still unset):
 #     PLATFORM_BASE_DOMAIN=example.com     apps at https://<slug>.example.com
 #     PUBLIC_URL=https://hub.example.com   the app-host
-#     CONSOLE_HOSTNAME=console.example.com the admin console
+#     CONSOLE_HOSTNAME=console.example.com the admin console (behind Cloudflare Access)
+#     MCP_HOSTNAME=mcp.example.com         the MCP server for claude.ai (NOT behind Access)
 #   Everything is then one level under the domain: a single tunnel public hostname
 #   (*.example.com) and a single wildcard DNS record serve all of it, covered by the free
 #   Cloudflare certificate.
@@ -125,7 +126,7 @@ fi
 
 unset_host() { local v; v=$(get_var "$1"); [[ -z $v || $v == *example.com* ]]; }
 if [[ -n $DOMAIN ]]; then
-  for pair in "PLATFORM_BASE_DOMAIN=$DOMAIN" "PUBLIC_URL=https://hub.$DOMAIN" "CONSOLE_HOSTNAME=console.$DOMAIN"; do
+  for pair in "PLATFORM_BASE_DOMAIN=$DOMAIN" "PUBLIC_URL=https://hub.$DOMAIN" "CONSOLE_HOSTNAME=console.$DOMAIN" "MCP_HOSTNAME=mcp.$DOMAIN"; do
     var=${pair%%=*}
     if unset_host "$var"; then
       set_var "$var" "${pair#*=}"
@@ -165,7 +166,7 @@ Back up OFF this host (password manager / sealed storage), now and after every c
 EOF
 
 todo=()
-for var in PUBLIC_URL PLATFORM_BASE_DOMAIN CONSOLE_HOSTNAME CF_ACCESS_TEAM_DOMAIN CF_ACCESS_AUD CLOUDFLARE_TUNNEL_TOKEN; do
+for var in PUBLIC_URL PLATFORM_BASE_DOMAIN CONSOLE_HOSTNAME MCP_HOSTNAME CF_ACCESS_TEAM_DOMAIN CF_ACCESS_AUD CLOUDFLARE_TUNNEL_TOKEN; do
   v=$(get_var "$var")
   if [[ -z $v || $v == *example.com* || $v == yourteam.* || $v == paste-* ]]; then todo+=("$var"); fi
 done

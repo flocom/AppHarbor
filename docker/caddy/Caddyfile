@@ -4,6 +4,7 @@
 #
 #   cloudflared ──► proxy:8080 ──┬─► app-host-blue:3000 / app-host-green:3000   (Host = PUBLIC_URL's host)
 #                                ├─► console:3100                               (Host = CONSOLE_HOSTNAME)
+#                                ├─► mcp:3200                                   (Host = MCP_HOSTNAME)
 #                                ├─► appharbor-app-<slug>-<color>:<port>        (Host = <slug>.<PLATFORM_BASE_DOMAIN>)
 #                                └─► 404                                        (any other Host)
 #
@@ -109,6 +110,27 @@ http://{$CONSOLE_HOSTNAME:console.invalid}:8080 {
 	}
 	handle_errors {
 		respond "The console is not available right now." 502
+	}
+}
+
+# Remote MCP server + its OAuth endpoints (claude.ai custom connector). NOT behind Cloudflare
+# Access: claude.ai's servers must reach it; every request is authenticated by the MCP service
+# itself (OAuth 2.1 bearer tokens approved with a passkey in the console). Small bodies only.
+http://{$MCP_HOSTNAME:mcp.invalid}:8080 {
+	import appharbor_no_apps
+	request_body {
+		max_size 1MB
+	}
+	reverse_proxy mcp:3200 {
+		lb_try_duration 2s
+		header_up -X-Drain-Probe
+		transport http {
+			dial_timeout 2s
+			response_header_timeout 60s
+		}
+	}
+	handle_errors {
+		respond "The MCP server is not available right now." 502
 	}
 }
 

@@ -27,7 +27,7 @@ export interface BudgetInput {
   redisNodes?: number;
   /**
    * Additional memory (MB) reserved for anything else running in the slice. The deployer,
-   * docker-guard and the admin console are already accounted for. Default 0.
+   * docker-guard, the admin console and the MCP server are already accounted for. Default 0.
    */
   extraReservedMb?: number;
 }
@@ -55,9 +55,10 @@ export interface Budget {
   APP_HOST_WORKERS: number;
   APP_HOST_MAX_OLD_SPACE_MB: number;
   WORKER_MAX_OLD_SPACE_MB: number;
-  /** Heaps of the deployer and the admin console (docker-guard is fixed at 64 MB). */
+  /** Heaps of the deployer, the admin console and the MCP server (docker-guard: fixed 64 MB). */
   DEPLOYER_MAX_OLD_SPACE_MB: number;
   CONSOLE_MAX_OLD_SPACE_MB: number;
+  MCP_MAX_OLD_SPACE_MB: number;
   PG_POOL_MAX: number;
   UV_THREADPOOL_SIZE: number;
   /** Everything reserved for platform services (data, edge, app-host, deployer, slack). */
@@ -129,11 +130,12 @@ export function computeBudget(input: BudgetInput): Budget {
   const poolMax = clamp(Math.floor((maxConnections * 0.3) / (httpProcs + 1)), 2, 20);
 
   const fixed = Object.values(FIXED_SERVICES_MB).reduce((a, b) => a + b, 0);
-  // Deployer (builds stream tarballs, never buffers them), admin console (low traffic) and
-  // docker-guard: three more Node processes.
+  // Deployer (builds stream tarballs, never buffers them), admin console (low traffic), MCP
+  // server (low traffic) and docker-guard: four more Node processes.
   const deployerHeap = clamp(Math.floor(budgetMem * 0.05), 128, 256);
   const consoleHeap = clamp(Math.floor(budgetMem * 0.03), 96, 128);
-  const controlPlane = deployerHeap + consoleHeap + DOCKER_GUARD_HEAP_MB + 3 * NODE_BASE_MB;
+  const mcpHeap = clamp(Math.floor(budgetMem * 0.03), 96, 128);
+  const controlPlane = deployerHeap + consoleHeap + mcpHeap + DOCKER_GUARD_HEAP_MB + 4 * NODE_BASE_MB;
   const extra = Math.max(0, Math.floor(input.extraReservedMb ?? 0));
   const slack = Math.floor(budgetMem * 0.05); // page cache / OS headroom inside the slice
   const platform =
@@ -170,6 +172,7 @@ export function computeBudget(input: BudgetInput): Budget {
     WORKER_MAX_OLD_SPACE_MB: workerHeap,
     DEPLOYER_MAX_OLD_SPACE_MB: deployerHeap,
     CONSOLE_MAX_OLD_SPACE_MB: consoleHeap,
+    MCP_MAX_OLD_SPACE_MB: mcpHeap,
     PG_POOL_MAX: poolMax,
     UV_THREADPOOL_SIZE: clamp(Math.ceil(budgetCpu) * 2, 4, 16),
     PLATFORM_MEM_MB: platform,

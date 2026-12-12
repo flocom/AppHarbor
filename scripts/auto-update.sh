@@ -9,7 +9,7 @@
 #   (no mode)      timer run: check + update every component, then run queued console jobs
 #   --jobs         only claim and run queued platform_jobs (poller, every ~15 s); silent when idle
 #   --check-only   look for updates and publish them to platform_status; change nothing
-#   --components   limit to some of: app-host worker deployer console proxy postgres redis
+#   --components   limit to some of: app-host worker deployer console mcp proxy postgres redis
 #                  haproxy etcd cloudflared
 #   --dry-run      like --check-only, plus show what would be done for the app tier
 #   --force        redeploy even when up to date or marked bad, run even when paused
@@ -18,9 +18,10 @@
 #   app-host / worker  APP_IMAGE (CI image, cosign-verified): blue then green (the proxy routes
 #                      around the colour being replaced), then the worker. Rollback image kept
 #                      as <repo>:rollback; a failed image is recorded as bad and skipped.
-#   deployer / console services on APP_IMAGE roll with the app tier, after the app-hosts and the
-#                      worker (docker-guard, deployer, then the console; the console is a single
-#                      instance: a few seconds of unavailability while it is recreated). One
+#   deployer / console / mcp services on APP_IMAGE roll with the app tier, after the app-hosts
+#                      and the worker (docker-guard, deployer, the console, then the MCP server;
+#                      console and mcp are single instances: a few seconds of unavailability
+#                      while each is recreated; MCP clients retry). One
 #                      that was ALREADY unhealthy before the run (e.g. console not configured
 #                      yet) is updated last, best effort, and never triggers a rollback of the
 #                      tier. Services with their own image (DEPLOYER_SERVICES below) are pulled
@@ -488,9 +489,9 @@ comp_of_service() {
   esac
 }
 
-# Control-plane services (deployer, docker-guard, console) that are not healthy BEFORE the run:
-# their failure says nothing about the new image, so they must not roll back the tier.
-is_control_plane() { case $1 in deployer | docker-guard | console) return 0 ;; *) return 1 ;; esac; }
+# Control-plane services (deployer, docker-guard, console, mcp) that are not healthy BEFORE the
+# run: their failure says nothing about the new image, so they must not roll back the tier.
+is_control_plane() { case $1 in deployer | docker-guard | console | mcp) return 0 ;; *) return 1 ;; esac; }
 already_unhealthy() {
   local cid=$1 h
   [[ -n $cid ]] || return 1
@@ -504,7 +505,7 @@ legacy_layout() {
 }
 
 # ---------------------------------------------------------------------------------------------
-# App tier: app-host-blue/green, worker (+ deployer/console when they use APP_IMAGE).
+# App tier: app-host-blue/green, worker (+ deployer/console/mcp when they use APP_IMAGE).
 # Runs in a subshell (rollback/die exit it); results go to RESULTS_FILE.
 # ---------------------------------------------------------------------------------------------
 app_update() {
@@ -522,7 +523,7 @@ app_update() {
 
   if [[ $check_only == 1 ]]; then
     local c
-    for c in app-host worker deployer console; do
+    for c in app-host worker deployer console mcp; do
       printf '%s\n' "${want[@]}" | grep -q "^${APP_SERVICES[$c]%% *}$" || continue
       set_step "$c: checking for a new image"
       check_app "$c"
@@ -735,9 +736,9 @@ run_all() {
     if [[ -n ${APP_SERVICES[$comp]:-} ]]; then
       for svc in ${APP_SERVICES[$comp]}; do
         service_exists "$svc" || continue
-        # deployer/console services built from APP_IMAGE roll with the app tier; the others
+        # deployer/console/mcp services built from APP_IMAGE roll with the app tier; the others
         # (own image, e.g. docker-guard) are pulled and recreated on their own.
-        if [[ $comp == deployer || $comp == console ]] && [[ $(svc_config "$svc" image) != "$APP_IMAGE" ]]; then
+        if [[ $comp == deployer || $comp == console || $comp == mcp ]] && [[ $(svc_config "$svc" image) != "$APP_IMAGE" ]]; then
           own_svcs+=("$comp:$svc")
           continue
         fi
@@ -767,7 +768,7 @@ run_all() {
   fi
   # Refresh what the console shows for the app tier after an update.
   if [[ $check_only != 1 ]]; then
-    for comp in app-host worker deployer console; do
+    for comp in app-host worker deployer console mcp; do
       printf '%s\n' "$@" | grep -qx "$comp" || continue
       check_app "$comp" >/dev/null 2>&1 && publish_component "$comp"
     done

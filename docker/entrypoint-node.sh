@@ -4,6 +4,7 @@
 #   entrypoint-node.sh server   -> node --max-old-space-size=$APP_HOST_MAX_OLD_SPACE_MB dist/server.js
 #   entrypoint-node.sh worker   -> node --max-old-space-size=$WORKER_MAX_OLD_SPACE_MB   dist/worker.js
 #   entrypoint-node.sh console  -> node --max-old-space-size=$CONSOLE_MAX_OLD_SPACE_MB  dist/console/server.js
+#   entrypoint-node.sh mcp      -> node --max-old-space-size=$MCP_MAX_OLD_SPACE_MB      dist/cli/mcp.js
 #   entrypoint-node.sh deployer -> node --max-old-space-size=$DEPLOYER_MAX_OLD_SPACE_MB dist/cli/deployer.js
 #   entrypoint-node.sh docker-guard -> node --max-old-space-size=64 dist/cli/docker-guard.js
 #   entrypoint-node.sh <cmd...> -> exec <cmd...> unchanged (e.g. `node dist/cli/migrate.js`)
@@ -51,7 +52,7 @@ else
   # Only the long-running roles care (a one-off command such as `node dist/cli/migrate.js`
   # passes through unchanged and does not need the budget).
   case $ROLE in
-    server | worker | console | deployer | docker-guard)
+    server | worker | console | mcp | deployer | docker-guard)
       echo "entrypoint-node: WARNING budget file $BUDGET_FILE not found, using fallback defaults" >&2
       ;;
   esac
@@ -61,6 +62,7 @@ APP_HOST_MAX_OLD_SPACE_MB=$(int_or "${APP_HOST_MAX_OLD_SPACE_MB:-}" 384)
 WORKER_MAX_OLD_SPACE_MB=$(int_or "${WORKER_MAX_OLD_SPACE_MB:-}" 256)
 DEPLOYER_MAX_OLD_SPACE_MB=$(int_or "${DEPLOYER_MAX_OLD_SPACE_MB:-}" 256)
 CONSOLE_MAX_OLD_SPACE_MB=$(int_or "${CONSOLE_MAX_OLD_SPACE_MB:-}" 128)
+MCP_MAX_OLD_SPACE_MB=$(int_or "${MCP_MAX_OLD_SPACE_MB:-}" 128)
 PG_POOL_MAX=$(int_or "${PG_POOL_MAX:-}" 5)
 UV_THREADPOOL_SIZE=$(int_or "${UV_THREADPOOL_SIZE:-}" 4)
 APP_HOST_WORKERS=$(int_or "${APP_HOST_WORKERS:-}" 1)
@@ -74,6 +76,12 @@ case $ROLE in
     # The admin console is a small, low-traffic service: its own heap cap and a tiny pool.
     heap=$CONSOLE_MAX_OLD_SPACE_MB script=dist/console/server.js
     PG_POOL_MAX=$(int_or "${CONSOLE_PG_POOL_MAX:-}" 3)
+    export PG_POOL_MAX
+    ;;
+  mcp)
+    # Remote MCP server (claude.ai connector): small, low traffic, same tiny pool as the console.
+    heap=$MCP_MAX_OLD_SPACE_MB script=dist/cli/mcp.js
+    PG_POOL_MAX=$(int_or "${MCP_PG_POOL_MAX:-}" 3)
     export PG_POOL_MAX
     ;;
   deployer) heap=$DEPLOYER_MAX_OLD_SPACE_MB script=dist/cli/deployer.js ;;
