@@ -25,6 +25,15 @@ export const ConsoleEnvSchema = z.object({
     .pipe(z.string().regex(HOSTNAME_RE, 'CONSOLE_HOSTNAME must be a bare hostname (no scheme, no port)')),
   /** App-host public URL (optional): its host can never be claimed by an app. */
   PUBLIC_URL: z.preprocess((v) => (v === '' ? undefined : v), z.string().url().optional()),
+  /** Host of the MCP server (default mcp.<PLATFORM_BASE_DOMAIN>): never claimable by an app. */
+  MCP_HOSTNAME: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z
+      .string()
+      .transform((s) => s.trim().toLowerCase())
+      .pipe(z.string().regex(HOSTNAME_RE, 'MCP_HOSTNAME must be a bare hostname (no scheme, no port)'))
+      .optional(),
+  ),
   /** Base domain of the deployed apps: <slug>.<PLATFORM_BASE_DOMAIN>. */
   PLATFORM_BASE_DOMAIN: z
     .string()
@@ -115,5 +124,6 @@ export function loadConsoleEnv(source: NodeJS.ProcessEnv = process.env): Console
     origin = u.origin;
     rpId = u.hostname;
   }
-  return { ...e, origin, rpId, accessDisabled };
+  const MCP_HOSTNAME = e.MCP_HOSTNAME ?? `mcp.${e.PLATFORM_BASE_DOMAIN}`;
+  return { ...e, MCP_HOSTNAME, origin, rpId, accessDisabled };
 }

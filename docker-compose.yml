@@ -754,6 +754,8 @@ services:
       TOKEN_ENCRYPTION_KEYS: ${TOKEN_ENCRYPTION_KEYS:?TOKEN_ENCRYPTION_KEYS must be set in .env}
       PLATFORM_BASE_DOMAIN: ${PLATFORM_BASE_DOMAIN:-}
       CONSOLE_HOSTNAME: ${CONSOLE_HOSTNAME:-}
+      # Never routed to an app (same default as the mcp service).
+      MCP_HOSTNAME: ${MCP_HOSTNAME:-mcp.${PLATFORM_BASE_DOMAIN:-invalid}}
       # Role with CREATEDB CREATEROLE created by the cluster bootstrap (per-app databases).
       PG_PLATFORM_ADMIN_USER: platform_admin
       PG_PLATFORM_ADMIN_PASSWORD: ${PG_PLATFORM_ADMIN_PASSWORD:?PG_PLATFORM_ADMIN_PASSWORD must be set in .env}
@@ -858,6 +860,8 @@ services:
       CONSOLE_LOGIN_RATE_LIMIT_PER_MINUTE: ${CONSOLE_LOGIN_RATE_LIMIT_PER_MINUTE:-20}
       CONSOLE_PG_POOL_MAX: ${CONSOLE_PG_POOL_MAX:-3}
       MCP_GRANT_TTL_DAYS: ${MCP_GRANT_TTL_DAYS:-30}
+      # Never claimable by an app (same default as the mcp service).
+      MCP_HOSTNAME: ${MCP_HOSTNAME:-mcp.${PLATFORM_BASE_DOMAIN:-invalid}}
     volumes:
       - budget:/run/budget:ro
     tmpfs:

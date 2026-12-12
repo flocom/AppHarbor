@@ -143,7 +143,10 @@ export async function listApps(ctx: ServiceCtx) {
 export async function createApp(ctx: ServiceCtx, who: Actor, input: CreateAppInput) {
   const hostname = appHostname(input.slug, ctx.env.PLATFORM_BASE_DOMAIN);
   const appHostHost = ctx.env.PUBLIC_URL ? new URL(ctx.env.PUBLIC_URL).hostname.toLowerCase() : null;
-  if (hostname === ctx.env.CONSOLE_HOSTNAME || hostname === appHostHost) fail(409, 'slug_taken');
+  // Platform hostnames (console, app-host, MCP server) can never be claimed by an app: the proxy
+  // would route the platform's traffic (OAuth codes, bearer tokens) to the app.
+  const platformHosts = [ctx.env.CONSOLE_HOSTNAME, appHostHost, ctx.env.MCP_HOSTNAME?.toLowerCase()];
+  if (platformHosts.includes(hostname)) fail(409, 'slug_taken');
   let id: string;
   try {
     const row = await ctx.db
@@ -227,6 +230,28 @@ export async function updateApp(
   );
   await auditAs(ctx, who, 'app.update', { changes }, app.slug);
   return { ok: true as const, changes };
+}
+
+/**
+ * MCP: deploying a ref other than the app's branch, or than a commit this app already ran, is a
+ * code-source change (a GitHub commit SHA can even come from a fork of the repository): it needs
+ * the owner's approval like a branch change.
+ */
+export async function deployRefNeedsConfirmation(
+  ctx: ServiceCtx,
+  app: AppRow,
+  ref: string,
+): Promise<boolean> {
+  if (ref === app.branch) return false;
+  if (!/^[0-9a-f]{7,40}$/.test(ref)) return true;
+  const known = await ctx.db
+    .selectFrom('deployments')
+    .select('id')
+    .where('app_id', '=', app.id)
+    .where('commit_sha', 'like', `${ref}%`)
+    .where('status', 'in', ['live', 'superseded'])
+    .executeTakeFirst();
+  return !known;
 }
 
 // ---- deployments & logs ----
@@ -409,6 +434,65 @@ export async function revealEnv(ctx: ServiceCtx, who: Actor, slug: string, key: 
   const value = decrypt(ctx.ring, row.value_encrypted, envAad(app.id, key));
   await auditAs(ctx, who, 'env.reveal', { key }, app.slug);
   return { key, value, is_secret: row.is_secret };
+}
+
+/**
+ * Variables that make the runtime (or the build) load or run other code, or reroute its traffic:
+ * setting one is as powerful as reading every secret of the app (e.g.
+ * NODE_OPTIONS=--import=data:..., BASH_ENV=$(...), HTTPS_PROXY=attacker). Through MCP they need
+ * the owner's approval, like a secret.
+ */
+export const RUNTIME_ENV_KEYS: ReadonlySet<string> = new Set([
+  'NODE_OPTIONS',
+  'NODE_PATH',
+  'NODE_EXTRA_CA_CERTS',
+  'NODE_TLS_REJECT_UNAUTHORIZED',
+  'BASH_ENV',
+  'ENV',
+  'SHELLOPTS',
+  'BASHOPTS',
+  'PS4',
+  'PROMPT_COMMAND',
+  'IFS',
+  'PATH',
+  'HOME',
+  'TMPDIR',
+  'PYTHONPATH',
+  'PYTHONSTARTUP',
+  'PYTHONHOME',
+  'PYTHONINSPECT',
+  'PYTHONWARNINGS',
+  'PYTHONBREAKPOINT',
+  'PERL5OPT',
+  'PERL5LIB',
+  'PERLLIB',
+  'PERL5DB',
+  'RUBYOPT',
+  'RUBYLIB',
+  'JAVA_TOOL_OPTIONS',
+  '_JAVA_OPTIONS',
+  'JDK_JAVA_OPTIONS',
+  'JAVA_OPTS',
+  'CLASSPATH',
+  'DOTNET_STARTUP_HOOKS',
+  'PHPRC',
+  'PHP_INI_SCAN_DIR',
+  'GCONV_PATH',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'REQUESTS_CA_BUNDLE',
+  'CURL_CA_BUNDLE',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'BUN_OPTIONS',
+  'DENO_DIR',
+]);
+const RUNTIME_ENV_PREFIXES = ['LD_', 'DYLD_', 'GIT_', 'NPM_CONFIG_', 'YARN_', 'CORECLR_', 'DOTNET_'];
+
+export function isRuntimeEnvKey(key: string): boolean {
+  return RUNTIME_ENV_KEYS.has(key) || RUNTIME_ENV_PREFIXES.some((p) => key.startsWith(p));
 }
 
 /** True when the change sets a secret, overwrites a secret or deletes a secret. */

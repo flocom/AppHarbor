@@ -266,6 +266,9 @@ export function oauthRoutes(ctx: McpCtx) {
         ...noStore,
         'content-type': 'text/plain; charset=utf-8',
       });
+    // RFC 6749 3.1: a parameter must not be repeated (never guess which redirect_uri was meant).
+    if (Object.values(c.req.queries()).some((v) => (v?.length ?? 0) > 1))
+      return page(400, 'repeated parameter');
     const clientId = q.client_id ?? '';
     if (!/^mcpc_[A-Za-z0-9_-]{22,64}$/.test(clientId)) return page(400, 'unknown client');
     const client = await ctx.db

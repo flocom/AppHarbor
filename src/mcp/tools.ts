@@ -510,11 +510,19 @@ export function buildMcpServer(ctx: McpCtx, principal: Principal, log: Logger, i
     'deploy_app',
     {
       title: 'Deploy app',
-      description: 'Deploy the latest commit of the app branch, or a given ref/commit.',
+      description:
+        'Deploy the latest commit of the app branch, or a given ref/commit. Another ref than the ' +
+        'app branch (or a commit it already ran).' +
+        APPROVAL_NOTE,
       annotations: ACT,
     },
     z.object({ slug, ref: z.string().trim().regex(REF_RE).optional() }),
-    async ({ slug: s, ref }) => apps.deployApp(ctx, who, s, ref),
+    async ({ slug: s, ref }) => {
+      const app = await apps.getMutableApp(ctx, s);
+      if (ref !== undefined && (await apps.deployRefNeedsConfirmation(ctx, app, ref)))
+        return requestApproval(t, 'app.deploy_ref', { slug: s, ref });
+      return apps.deployApp(ctx, who, s, ref);
+    },
   );
 
   tool(
@@ -566,14 +574,18 @@ export function buildMcpServer(ctx: McpCtx, principal: Principal, log: Logger, i
       title: 'Change environment variables',
       description:
         'Set and/or delete environment variables of an app in one batch, then redeploy. ' +
-        'Non-secret changes apply at once; setting a secret, overwriting or deleting one.' +
+        'Non-secret changes apply at once; setting a secret, overwriting or deleting one, or ' +
+        'setting a variable that changes which code runs (NODE_OPTIONS, LD_*, *_PROXY...).' +
         APPROVAL_NOTE,
       annotations: ACT,
     },
     z.object({ slug, change: envChangeSchema }),
     async ({ slug: s, change }) => {
       const app = await apps.getMutableApp(ctx, s);
-      if (await apps.envChangeTouchesSecret(ctx, app.id, change))
+      if (
+        (await apps.envChangeTouchesSecret(ctx, app.id, change)) ||
+        change.set.some((v) => apps.isRuntimeEnvKey(v.key))
+      )
         return requestApproval(t, 'env.change', { slug: s, change });
       return apps.changeEnv(ctx, who, s, change, { confirmed: false });
     },
@@ -792,5 +804,5 @@ export const APPROVAL_TOOLS = [
   'remove_passkey',
   'sign_out_other_sessions',
 ] as const;
-/** Approval only for some inputs (code source change, secret env var). */
-export const CONDITIONAL_APPROVAL_TOOLS = ['update_app', 'change_env_vars'] as const;
+/** Approval only for some inputs (code source change, secret or runtime env var, foreign ref). */
+export const CONDITIONAL_APPROVAL_TOOLS = ['update_app', 'change_env_vars', 'deploy_app'] as const;

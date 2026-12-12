@@ -115,6 +115,11 @@ export function ConsentPage() {
                 this connection yourself.
               </div>
             )}
+            <div class="alert alert-warning" role="alert">
+              Approve only if you clicked Connect in your own assistant a moment ago. If someone sent you this
+              link, Deny: anyone can create one, and approving would give their account access to this
+              platform.
+            </div>
             {data.loopback_only && (
               <div class="alert alert-warning" role="alert">
                 This client runs on a computer (localhost). Any program on that computer could receive the

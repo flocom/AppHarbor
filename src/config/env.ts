@@ -74,6 +74,8 @@ export const EnvSchema = z.object({
   PLATFORM_BASE_DOMAIN: hostname.optional(),
   /** Hostname of the admin console (routed by the proxy to console:3100). */
   CONSOLE_HOSTNAME: hostname.optional(),
+  /** Hostname of the MCP server (routed by the proxy to mcp:3200; default mcp.<base domain>). */
+  MCP_HOSTNAME: hostname.optional(),
   /** GitHub REST API base. Anything but the default is a TEST aid and is refused in production. */
   GITHUB_API_BASE: z
     .url()

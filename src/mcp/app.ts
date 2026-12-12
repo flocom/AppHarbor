@@ -105,7 +105,9 @@ export function buildMcpApp(ctx: McpCtx) {
     },
     {
       legacy: 'stateless',
-      responseMode: 'auto',
+      // JSON, not SSE: with SSE the Response is returned before the tool runs, so the timeout and
+      // the concurrency slot below would end while the tool is still working.
+      responseMode: 'json',
       maxRequestBodySize: MCP_BODY_LIMIT,
       onerror: (e) => logger.child({ service: 'mcp' }).warn({ err: e.message }, 'mcp protocol error'),
     },
@@ -149,6 +151,23 @@ export function buildMcpApp(ctx: McpCtx) {
       return c.json({ error: 'too_many_concurrent_requests' }, 429);
     }
 
+    // One HTTP request = one JSON-RPC message. Batches (removed from MCP in 2025-06-18) would run
+    // N tool calls for one rate-limit hit and one concurrency slot.
+    let request = c.req.raw;
+    if (c.req.method === 'POST') {
+      const text = await c.req.text();
+      if (text.trimStart().startsWith('['))
+        return c.json(
+          {
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32600, message: 'JSON-RPC batches are not supported' },
+          },
+          400,
+        );
+      request = new Request(c.req.raw.url, { method: 'POST', headers: c.req.raw.headers, body: text });
+    }
+
     inFlight++;
     perGrant.set(principal.grantId, mine + 1);
     const log = c.get('log').child({ grant: principal.grantId, client: principal.clientName });
@@ -160,18 +179,32 @@ export function buildMcpApp(ctx: McpCtx) {
       resource: new URL(env.resource),
       extra: { principal, log, ip: c.get('ip') } satisfies McpExtra,
     };
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      inFlight--;
+      const n = (perGrant.get(principal.grantId) ?? 1) - 1;
+      if (n <= 0) perGrant.delete(principal.grantId);
+      else perGrant.set(principal.grantId, n);
+    };
+    // The slot is held until the work has really finished (body included), even after a 504:
+    // a timed-out tool keeps running, and must keep counting against the caps.
+    const work = (async () => {
+      const res = await handler.fetch(request, { authInfo });
+      if (c.req.method !== 'POST') return res;
+      return new Response(await res.arrayBuffer(), { status: res.status, headers: res.headers });
+    })();
+    void work.then(release, release);
     let timer: NodeJS.Timeout | undefined;
     try {
       const timeout = new Promise<Response>((resolve) => {
         timer = setTimeout(() => resolve(c.json({ error: 'timeout' }, 504)), env.MCP_REQUEST_TIMEOUT_MS);
       });
-      return await Promise.race([handler.fetch(c.req.raw, { authInfo }), timeout]);
+      return await Promise.race([work, timeout]);
     } finally {
       clearTimeout(timer);
-      inFlight--;
-      const n = (perGrant.get(principal.grantId) ?? 1) - 1;
-      if (n <= 0) perGrant.delete(principal.grantId);
-      else perGrant.set(principal.grantId, n);
+      if (c.req.method !== 'POST') release();
     }
   };
   app.all('/mcp', mcp);

@@ -20,7 +20,7 @@ export interface Actor {
 
 /** The subset of the console context the shared services need (the MCP server provides it too). */
 export type ServiceCtx = Pick<ConsoleCtx, 'db' | 'redis' | 'ring' | 'github' | 'now'> & {
-  env: Pick<ConsoleEnv, 'PLATFORM_BASE_DOMAIN' | 'CONSOLE_HOSTNAME' | 'PUBLIC_URL'>;
+  env: Pick<ConsoleEnv, 'PLATFORM_BASE_DOMAIN' | 'CONSOLE_HOSTNAME' | 'PUBLIC_URL' | 'MCP_HOSTNAME'>;
 };
 
 /** Append an audit row for a state-changing action (never with secret values). */

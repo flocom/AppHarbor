@@ -172,6 +172,12 @@ async function main() {
       reservedHostnames: [
         new URL(e.PUBLIC_URL).hostname,
         ...(e.CONSOLE_HOSTNAME ? [e.CONSOLE_HOSTNAME] : []),
+        // The MCP server (OAuth codes, bearer tokens): same default as the mcp service.
+        ...(e.MCP_HOSTNAME
+          ? [e.MCP_HOSTNAME]
+          : e.PLATFORM_BASE_DOMAIN
+            ? [`mcp.${e.PLATFORM_BASE_DOMAIN}`]
+            : []),
       ],
     },
   });

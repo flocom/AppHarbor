@@ -52,7 +52,7 @@ export async function setupMcp(overrides: Record<string, string> = {}) {
   });
   if (verify.status !== 200) throw new Error(`enrollment failed: ${JSON.stringify(verify.json)}`);
 
-  const build = (extra: Record<string, string> = {}) => {
+  const build = (extra: Record<string, string> = {}, ctxOverrides: { github?: GithubClient } = {}) => {
     const env = loadMcpEnv({
       NODE_ENV: 'test',
       LOG_LEVEL: 'silent',
@@ -75,7 +75,7 @@ export async function setupMcp(overrides: Record<string, string> = {}) {
       redis: consoleEnv.ctx.redis,
       // The console decrypts what the MCP server encrypts (approval parameters).
       ring: consoleEnv.ctx.ring,
-      github: new GithubClient(githubFetch, 'https://github.test'),
+      github: ctxOverrides.github ?? new GithubClient(githubFetch, 'https://github.test'),
     });
     const { app, close } = buildMcpApp(ctx);
     /** fetch() routed to the in-process app, with the Host a real proxy would send. */

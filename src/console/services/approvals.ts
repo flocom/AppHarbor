@@ -5,6 +5,7 @@ import { auditAs, type Actor, type ServiceCtx } from '../lib/actor.js';
 import { fail, UUID_RE } from '../lib/http.js';
 import { redactObject } from '../lib/redact.js';
 import {
+  REF_RE,
   displayNameSchema,
   emailSchema,
   envChangeSchema,
@@ -36,6 +37,15 @@ export const RESULT_TTL_MS = 5 * 60_000;
 export const EXECUTING_STALE_MS = 10 * 60_000;
 export const MAX_PENDING_PER_GRANT = 20;
 const MASK = '[secret]';
+
+/**
+ * The summary is what the owner reads before approving: parameters chosen by the AI client (a
+ * display name...) must not be able to reorder or hide text with control, bidi or line/paragraph
+ * separator characters. They are shown as U+FFFD.
+ */
+export function cleanSummary(s: string): string {
+  return s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '\uFFFD').slice(0, 1000);
+}
 
 const paramsAad = (id: string) => `mcp-approval:${id}:params`;
 const resultAad = (id: string) => `mcp-approval:${id}:result`;
@@ -107,7 +117,11 @@ export const APPROVAL_ACTIONS = {
       if (p.change.set.length)
         parts.push(`set ${p.change.set.map((s) => `${s.key}${s.is_secret ? ' (secret)' : ''}`).join(', ')}`);
       if (p.change.delete.length) parts.push(`delete ${p.change.delete.join(', ')}`);
-      return `Change environment variables of app ${p.slug}: ${parts.join('; ')} (then redeploy)`;
+      const runtime = p.change.set.filter((v) => apps.isRuntimeEnvKey(v.key)).map((v) => v.key);
+      const warn = runtime.length
+        ? ` — ${runtime.join(', ')} change${runtime.length === 1 ? 's' : ''} which code runs or where its traffic goes`
+        : '';
+      return `Change environment variables of app ${p.slug}: ${parts.join('; ')} (then redeploy)${warn}`;
     },
     appSlug: (p) => p.slug,
     execute: async (ctx, who, p) => ({
@@ -124,6 +138,14 @@ export const APPROVAL_ACTIONS = {
     execute: async (ctx, who, p) => ({
       result: await apps.updateApp(ctx, who, p.slug, p.changes, { confirmed: true }),
     }),
+  }),
+  'app.deploy_ref': def({
+    schema: z.strictObject({ slug: slugParam, ref: z.string().regex(REF_RE) }),
+    summary: (p) =>
+      `Deploy ${p.ref} on app ${p.slug} — not its branch nor a commit it already ran: ` +
+      'this code will receive the app secrets',
+    appSlug: (p) => p.slug,
+    execute: async (ctx, who, p) => ({ result: await apps.deployApp(ctx, who, p.slug, p.ref) }),
   }),
   'app.delete': def({
     schema: z.strictObject({ slug: slugParam, drop_database: z.boolean() }),
@@ -157,7 +179,7 @@ export const APPROVAL_ACTIONS = {
   'admin.invite': def({
     schema: z.strictObject({ email: emailSchema, display_name: displayNameSchema }),
     summary: (p) =>
-      `Invite ${p.email} (${p.display_name}) as a console ADMIN (full control of the platform). ` +
+      `Invite ${p.email} (${JSON.stringify(p.display_name)}) as a console ADMIN (full control of the platform). ` +
       'The enrollment link is shown only to you, here.',
     execute: async (ctx, who, p, approver, env) => {
       const r = await account.inviteAdmin(ctx, who, approver.email, p);
@@ -285,7 +307,7 @@ export async function createApproval(
       action,
       app_slug: d.appSlug?.(params) ?? null,
       params: JSON.stringify(masked),
-      summary: d.summary(params).slice(0, 1000),
+      summary: cleanSummary(d.summary(params)),
       created_at: now,
       expires_at: new Date(now.getTime() + APPROVAL_TTL_MS),
     })
@@ -305,7 +327,7 @@ export async function createApproval(
     { approval: row.id, action },
     d.appSlug?.(params) ?? null,
   );
-  return { id: row.id, expires_at: row.expires_at, summary: d.summary(params) };
+  return { id: row.id, expires_at: row.expires_at, summary: cleanSummary(d.summary(params)) };
 }
 
 /** Pending approvals past their deadline become "expired"; stale executions "failed". */

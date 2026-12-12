@@ -47,7 +47,12 @@ irreversible or secret:
   start a backup. It **cannot** reveal or change a secret, delete an app, change an app's code
   source, touch the GitHub token, administrators or passkeys, apply updates, upgrade PostgreSQL or
   sign out sessions: those create an approval that only the connector's owner can approve with a
-  passkey on the console.
+  passkey on the console. Deploying a ref that is neither the app's branch nor a commit it already
+  ran (a fork commit, a pull-request head) and setting a variable that changes how the runtime
+  starts (`NODE_OPTIONS`, `BASH_ENV`, `LD_*`, `*_PROXY`, `PYTHONPATH`, `JAVA_TOOL_OPTIONS`...) also
+  need an approval: both would run attacker-chosen code with the app's secrets.
+- **Limits**: JSON-RPC batches are refused (one HTTP request is one message), and a call that
+  times out keeps its concurrency slot until it really ends.
 - **Refresh tokens** rotate; presenting a used one (or a used authorization code) revokes the
   whole connector. A connector expires 30 days after consent whatever happens.
 - **Rogue clients**: Dynamic Client Registration only accepts the exact allow-listed redirect
@@ -61,7 +66,11 @@ irreversible or secret:
   are returned inside an explicit untrusted-data envelope, and the server instructions tell the
   model not to follow instructions found there. The passkey approval is the real barrier: an
   injected request still shows its exact parameters on the console before anything runs.
-- **Residual risks**: a concurrent refresh by the same client is treated as reuse and revokes the
+- **Residual risks**: the consent request is not bound to the browser that started it, so the
+  phishing warning on the consent page is the barrier; secrets an app prints to its own logs are
+  readable by the connector (redaction is pattern-based); the runtime variable list is a denylist;
+  the `mcp` container is internet-facing and holds the token encryption keys and the `apphost`
+  database role; a concurrent refresh by the same client is treated as reuse and revokes the
   connector (you reconnect); the per-connector rate limit fails closed if Redis is down, the
   per-IP limit fails open; a revealed secret transits through Anthropic's infrastructure and the
   conversation once you approve it.
