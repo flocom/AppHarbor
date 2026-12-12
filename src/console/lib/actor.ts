@@ -19,8 +19,11 @@ export interface Actor {
 }
 
 /** The subset of the console context the shared services need (the MCP server provides it too). */
-export type ServiceCtx = Pick<ConsoleCtx, 'db' | 'redis' | 'ring' | 'github' | 'now'> & {
-  env: Pick<ConsoleEnv, 'PLATFORM_BASE_DOMAIN' | 'CONSOLE_HOSTNAME' | 'PUBLIC_URL'>;
+export type ServiceCtx = Pick<ConsoleCtx, 'db' | 'redis' | 'ring' | 'github' | 'cloudflare' | 'now'> & {
+  env: Pick<ConsoleEnv, 'PLATFORM_BASE_DOMAIN' | 'CONSOLE_HOSTNAME' | 'PUBLIC_URL'> & {
+    /** Headless fallback when no Cloudflare token is saved in the console (console env only). */
+    CLOUDFLARE_API_TOKEN?: string;
+  };
 };
 
 /**

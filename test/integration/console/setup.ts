@@ -9,6 +9,7 @@ import { createAccessVerifier } from '../../../src/console/lib/access-jwt.js';
 import { GithubClient } from '../../../src/console/lib/github.js';
 import { createConsoleContext } from '../../../src/console/server.js';
 import { migrate } from '../../../src/db/migrate.js';
+import { CloudflareApi } from '../../../src/platform/shared/cloudflare.js';
 
 export const HOST = 'console.example.com';
 export const ORIGIN = `https://${HOST}`;
@@ -18,6 +19,7 @@ export const AUD = 'c'.repeat(64);
 /** Console app wired to the real Postgres/Redis test services, with a local Access JWKS. */
 export async function setupConsole(
   fetchImpl: typeof fetch = async () => new Response('{}', { status: 404 }),
+  opts: { cloudflare?: CloudflareApi } = {},
 ) {
   const { privateKey, publicKey } = await generateKeyPair('RS256');
   const jwks = { keys: [{ ...(await exportJWK(publicKey)), kid: 'k1', alg: 'RS256' }] };
@@ -42,6 +44,8 @@ export async function setupConsole(
   const ctx: ConsoleCtx = createConsoleContext(env, {
     access: createAccessVerifier({ teamDomain: TEAM, audience: AUD, keys: createLocalJWKSet(jwks) }),
     github: new GithubClient(fetchImpl, 'https://github.test'),
+    // Never the real API in tests: a local fake (or an address that answers nothing).
+    cloudflare: opts.cloudflare ?? new CloudflareApi(fetchImpl, 'https://cloudflare.test/client/v4'),
   });
   await sql`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`.execute(ctx.db);
   await migrate(ctx.pool, resolve('migrations'));

@@ -20,6 +20,7 @@ import type { Logger } from '../../lib/logger.js';
 import { buildAppEnv, checkMemoryBudget, type UserVar } from './app-env.js';
 import { renderAppsCaddy, type ProxyControl, type RouteEntry } from './caddy.js';
 import { DeploymentLog } from './deploy-log.js';
+import type { DnsManager } from './dns.js';
 import { dockerignoreFilter } from './dockerignore.js';
 import { PLATFORM_DOCKERFILE, planBuild } from './dockerfile.js';
 import { GithubError, type BranchHead, type RateInfo } from './github.js';
@@ -101,6 +102,9 @@ export interface DeployerConfig {
   sourceTimeoutMs?: number;
   statusIntervalMs?: number;
   healthIntervalMs?: number;
+  /** Cloudflare DNS: due-row loop (default 5 s) and full reconcile (default 10 min). */
+  dnsIntervalMs?: number;
+  dnsReconcileMs?: number;
 }
 
 export interface DeployerDeps {
@@ -115,6 +119,8 @@ export interface DeployerDeps {
   prober: Prober;
   log: Logger;
   config: DeployerConfig;
+  /** Cloudflare DNS + tunnel automation (null/absent: wildcard mode only). */
+  dns?: DnsManager | null;
 }
 
 class Cancelled extends Error {
@@ -249,6 +255,12 @@ export class Deployer {
       this.loops.push(loop('redis-acl', 300_000, () => this.deps.redisAcl!.reapplyAll()));
     this.loops.push(loop('build-cache', 6 * 3600_000, () => this.rt.pruneBuildCache()));
     this.loops.push(loop('deployment-logs', 6 * 3600_000, () => this.pruneDeploymentLogs()));
+    const dns = this.deps.dns;
+    if (dns) {
+      // Never blocks deploys: its own loops, its own error handling (app_dns rows).
+      this.loops.push(loop('dns', this.cfg.dnsIntervalMs ?? 5000, () => dns.processDue()));
+      this.loops.push(loop('dns-reconcile', this.cfg.dnsReconcileMs ?? 600_000, () => dns.reconcile()));
+    }
   }
 
   /** Graceful stop: running builds are cancelled and their jobs requeued; deploy phases finish. */
@@ -414,6 +426,10 @@ export class Deployer {
     signal: AbortSignal,
   ): Promise<Record<string, unknown>> {
     const app = await this.loadApp(p.app_id);
+    // DNS is asynchronous and best effort: a Cloudflare problem never fails or delays a deploy.
+    this.deps.dns
+      ?.kick(app.id)
+      .catch((e: unknown) => this.log.warn({ app: app.slug, err: errMsg(e) }, 'dns kick failed'));
     let dep: Deployment | undefined;
     if (p.deployment_id) {
       dep = await this.db
@@ -1111,6 +1127,19 @@ export class Deployer {
     delete this.status.apps[app.id];
     this.appRedactors.delete(app.id);
 
+    // Cloudflare: only the records commented with THIS app id and the ingress rule the platform
+    // added (if no live app uses the hostname). A failure is reported, never blocks the delete:
+    // the DNS reconcile loop removes orphans of deleted apps later.
+    let dns: Record<string, unknown> | undefined;
+    if (this.deps.dns) {
+      try {
+        dns = await this.deps.dns.removeApp(app);
+      } catch (e) {
+        dns = { error: errMsg(e).slice(0, 300), note: 'will be retried by the DNS reconcile loop' };
+        this.log.warn({ app: app.slug, err: errMsg(e) }, 'cloudflare cleanup failed');
+      }
+    }
+
     const left = await this.slugLeftovers(app);
     let released = false;
     if (!left.length) {
@@ -1132,6 +1161,7 @@ export class Deployer {
       redis_keys_kept: left.includes('redis_keys'),
       slug_released: released,
       ...(released ? {} : { reserved_by: left }),
+      ...(dns ? { dns } : {}),
       note: released
         ? `slug ${app.slug} released: a new app may use it (and ${app.hostname})`
         : dataKept.length
@@ -1460,6 +1490,7 @@ export class Deployer {
   async writeStatus(): Promise<void> {
     this.status.heartbeat_at = now().toISOString();
     this.status.running_jobs = [...this.running.values()].map((r) => `${r.job.kind}#${r.job.id}`);
+    if (this.deps.dns) this.status.cloudflare = this.deps.dns.status;
     const state = JSON.stringify(this.status);
     await this.db
       .insertInto('platform_status')

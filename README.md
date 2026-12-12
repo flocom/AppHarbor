@@ -245,7 +245,9 @@ app-pool firewall, the per-app database and Redis users) is automatic.
    a connection to the stopped proxy fail once; cloudflared keeps origin connections alive, so
    the spread is per connection, not per request). Caddy routes by `Host`.
 
-4. **DNS.** With `--domain`, only the wildcard is needed. Otherwise the dashboard creates the
+4. **DNS.** (Or let the platform manage app records through the Cloudflare API: see
+   [Automatic DNS](#2b-automatic-dns-with-the-cloudflare-api-optional); the platform hostnames below
+   are still set up by hand.) With `--domain`, only the wildcard is needed. Otherwise the dashboard creates the
    records of the `PUBLIC_URL` host and `CONSOLE_HOSTNAME`. Add the wildcard by hand: a **proxied CNAME** `*.<PLATFORM_BASE_DOMAIN>` →
    `<tunnel-id>.cfargotunnel.com`. Records you already have (`www`, `mail`, ...) keep priority over
    the wildcard. TLS ends at Cloudflare (Universal SSL covers one level of wildcard under your
@@ -787,7 +789,7 @@ The console **never touches Docker or the host**. It only reads and writes datab
 | Apps          | Deployed apps: create from a repository picker, deploy / redeploy / restart, deployments with build logs, live logs, environment variables (secrets encrypted at rest, reveal needs a passkey), settings, typed-confirmation delete; deleted apps that kept their data (slug reserved) with _Purge data_. |
 | Built-in apps | Apps served by app-host from `apps/`: shops, plans, usage and quotas.                                                                                                                                                                                                                                     |
 | Platform      | **Updates** (see below), components, backups ("Backup now"), PostgreSQL major upgrade (typed confirmation), job queue.                                                                                                                                                                                    |
-| Settings      | GitHub token (validated against GitHub, never shown again), my passkeys, my sessions, administrators (invite with a one-time link).                                                                                                                                                                       |
+| Settings      | GitHub token (validated against GitHub, never shown again), Cloudflare DNS (API token, never shown again; enabled domains), my passkeys, my sessions, administrators (invite with a one-time link).                                                                                                       |
 | Audit log     | Every state change with actor, IP and time. Secret values never appear.                                                                                                                                                                                                                                   |
 
 ### Manual Docker stack updates
@@ -806,7 +808,7 @@ The Platform page has an **Updates** section, and the header shows a badge (and 
 
 1. **Cloudflare Access first.** Every request (pages and API) must carry a valid `Cf-Access-Jwt-Assertion` (RS256, keys from `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`, audience = the application AUD, issuer = the team domain). The email in the token must belong to an enabled console admin. `/healthz` is the only open path.
 2. **Then a passkey** (WebAuthn, user verification required, origin and RP ID pinned to `https://CONSOLE_HOSTNAME`, signature counter checked). Sessions live in Postgres as SHA-256 hashes of a random token in a `__Host-console_session` cookie (Secure, HttpOnly, SameSite=Strict); 30 minutes idle, 12 hours maximum.
-3. **Step-up**: revealing or changing secrets, deleting an app, the GitHub token, inviting admins, applying stack updates and the PostgreSQL major upgrade need a passkey re-authentication within the last 5 minutes.
+3. **Step-up**: revealing or changing secrets, deleting an app, the GitHub and Cloudflare tokens, the app domains, inviting admins, applying stack updates and the PostgreSQL major upgrade need a passkey re-authentication within the last 5 minutes.
 4. **CSRF**: `Origin` (or `Sec-Fetch-Site: same-origin`) must match, plus `X-Requested-With`, and only JSON bodies are accepted.
 5. **Rate limits** per IP and per (email, IP) on authentication, with an exponential lockout after 5 failed passkey attempts.
 6. **Headers**: strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`), HSTS, `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, COOP/CORP, a restrictive Permissions-Policy and `Cache-Control: no-store` on everything but the hashed assets. No inline script or style; assets carry SRI hashes.
@@ -885,14 +887,14 @@ The OAuth issuer and the resource are both `https://CONSOLE_HOSTNAME/mcp` (a pat
 
 ### Tools
 
-| Kind                                | Tools                                                                                                                                                                                                                                                                                                                                                                                    |
-| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Read                                | `get_platform_overview`, `list_apps` (`deleted: true`: deleted apps still reserving their slug), `get_app`, `list_deployments`, `get_build_logs`, `get_runtime_logs`, `list_env_vars` (secret values masked), `list_jobs`, `search_audit_log`, `get_update_status`, `get_github_status`, `list_github_repos`, `list_admins`, `list_my_passkeys`, `list_approvals`, `get_approval_result` |
-| Act directly                        | `create_app`, `deploy_app`, `redeploy_app`, `rollback_app`, `restart_app`, `check_updates`, `run_backup`, `sync_repos`, `check_github_token`                                                                                                                                                                                                                                             |
-| Approval needed only in some cases  | `update_app` (when the code source changes: branch, root directory, build mode, Dockerfile path), `change_env_vars` (when a secret variable is set or deleted, or a runtime variable such as `NODE_OPTIONS`, `LD_PRELOAD` or `HTTPS_PROXY` is set), `deploy_app` (when the ref is neither the app's branch nor a commit it already ran)                                                  |
-| **Always needs a passkey approval** | `delete_app` (dropping the data frees the slug), `purge_deleted_app` (drop a deleted app's kept data, free its slug), `reveal_env_var`, `apply_updates`, `upgrade_postgres`, `set_github_token`, `remove_github_token`, `invite_admin`, `disable_admin`, `enable_admin`, `rename_passkey`, `remove_passkey`, `sign_out_other_sessions`                                                   |
+| Kind                                | Tools                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Read                                | `get_platform_overview`, `list_apps` (`deleted: true`: deleted apps still reserving their slug; DNS status), `get_app` (with its DNS status), `list_deployments`, `get_build_logs`, `get_runtime_logs`, `list_env_vars` (secret values masked), `list_jobs`, `search_audit_log`, `get_update_status`, `get_github_status`, `list_github_repos`, `list_domains` (domains apps can use, Cloudflare state; never the token), `list_admins`, `list_my_passkeys`, `list_approvals`, `get_approval_result` |
+| Act directly                        | `create_app` (optional `domain`), `deploy_app`, `redeploy_app`, `rollback_app`, `restart_app`, `retry_app_dns`, `check_updates`, `run_backup`, `sync_repos`, `check_github_token`                                                                                                                                                                                                                                                                                                                    |
+| Approval needed only in some cases  | `update_app` (when the code source changes: branch, root directory, build mode, Dockerfile path), `change_env_vars` (when a secret variable is set or deleted, or a runtime variable such as `NODE_OPTIONS`, `LD_PRELOAD` or `HTTPS_PROXY` is set), `deploy_app` (when the ref is neither the app's branch nor a commit it already ran)                                                                                                                                                              |
+| **Always needs a passkey approval** | `delete_app` (dropping the data frees the slug), `purge_deleted_app` (drop a deleted app's kept data, free its slug), `reveal_env_var`, `apply_updates`, `upgrade_postgres`, `set_github_token`, `remove_github_token`, `set_cloudflare_token`, `remove_cloudflare_token`, `set_app_domains`, `invite_admin`, `disable_admin`, `enable_admin`, `rename_passkey`, `remove_passkey`, `sign_out_other_sessions`                                                                                         |
 
-`apply_updates` always needs approval (with or without `override_pause`). There is no tool to read a GitHub token or to export secrets in bulk.
+`apply_updates` always needs approval (with or without `override_pause`). There is no tool to read a GitHub or Cloudflare token or to export secrets in bulk.
 
 ### Setup
 
@@ -953,6 +955,67 @@ and no deploy happens until it is replaced. There are no webhooks: the deployer 
   `X-Forwarded-Proto: https`. Both proxies serve every app (they import the same generated file
   and the deployer reloads both).
 - Unknown hostnames get a 404 from the proxy, an app without a healthy container a 503.
+- Alternative to the wildcard: let the platform create each app's DNS record and tunnel route
+  through the Cloudflare API, on the domain(s) of your choice (next section).
+
+### 2b. Automatic DNS with the Cloudflare API (optional)
+
+With a Cloudflare API token, the deployer creates the DNS record and the tunnel route of every app
+when it is created (and removes them when it is deleted), under the Cloudflare zone(s) you enable.
+Apps can then live on several domains (`shop.example.com`, `shop.brand.test`, ...). Without a
+token nothing changes: apps use `<slug>.<PLATFORM_BASE_DOMAIN>` and the wildcard of step 2.
+
+1. **Create the token**: Cloudflare dashboard → My Profile → API Tokens → Create Token → _Custom
+   token_, with exactly these permissions and nothing else:
+   - **Zone → DNS → Edit**, Zone Resources: _Include → Specific zone_ → each zone you will use;
+   - **Zone → Zone → Read**, on the same zones;
+   - **Account → Cloudflare Tunnel → Edit**, on the account that owns the tunnel of
+     `CLOUDFLARE_TUNNEL_TOKEN`.
+     Optionally restrict it to your server's IP (_Client IP Address Filtering_) and give it an expiry.
+2. **Paste it in the console**: Settings → _Cloudflare DNS_ → _Add token_ (passkey step-up). The
+   console verifies it (`/user/tokens/verify`), lists the zones it sees and whether it can read
+   DNS and the tunnel configuration. It is stored encrypted (AES-256-GCM, AAD
+   `setting:cloudflare_api_token`), never logged and never shown again: the console and the MCP
+   server only show its last 4 characters. _Verify_ re-checks it at any time. Headless installs can
+   set `CLOUDFLARE_API_TOKEN` in `.env` instead (passed to the deployer and the console only; a
+   token saved in the console wins).
+3. **Pick the domains**: in the same card, tick the zones whose apex may hold apps and choose the
+   **default domain** of new apps (a zone, or `PLATFORM_BASE_DOMAIN`). An app is always
+   `<slug>.<domain>`: only zone apexes are offered, because Cloudflare's Universal SSL certificate
+   covers one level under the zone only (`shop.example.com`, not `shop.apps.example.com`). A zone
+   still used by a live app cannot be disabled.
+4. **Create apps**: the console form, the API (`POST /api/apps` with `"domain"`) and the MCP
+   `create_app` tool take an optional domain among the enabled ones (`list_domains`). All the
+   existing hostname rules still apply (reserved slugs, the `PUBLIC_URL` / `CONSOLE_HOSTNAME`
+   hosts, uniqueness).
+
+What the deployer does (the console only writes rows; a DNS problem never fails or rolls back a
+deployment):
+
+- creates a **proxied CNAME** `<slug>.<domain>` → `<tunnel-id>.cfargotunnel.com` with the comment
+  `appharbor:app:<app id>` (tunnel and account ids come from `CLOUDFLARE_TUNNEL_TOKEN`; its secret
+  part is dropped at startup);
+- adds a tunnel ingress rule `<slug>.<domain>` → `http://proxy:8080` just before the catch-all,
+  unless a rule already covers the host (exact, or a wildcard to the proxy). Every other rule and
+  setting of the tunnel is kept as is; the read-modify-write runs under a PostgreSQL advisory lock
+  and is re-read to verify it;
+- **never touches what it did not create**: an existing record of the same name without its
+  comment marks the app _conflict_ (shown on the app page, re-checked hourly), and so does an
+  ingress rule for the host that routes elsewhere;
+- on delete / purge, removes only the records commented with that app's id and the ingress rule it
+  added (if no live app uses the host). A new app that reused the slug has a new id: nothing of it
+  is ever removed by an old job (a replayed delete of a released app is refused anyway);
+- retries failures with a capped backoff (30 s doubling, at most 1 h; `429` honours
+  `Retry-After`; every request has a timeout), and every 10 minutes repairs drift (missing record
+  or rule of a live app) and removes its own orphans (records commented with the id of an app
+  deleted in this database; unknown ids are left alone).
+
+The app page shows the URL, the DNS status (`pending`, `active`, `conflict`, `error`,
+`not_managed` = wildcard mode) with the last error, and a _Retry_ button (MCP: `retry_app_dns`).
+Every change is in the audit log (`dns.record_created`, `dns.record_deleted`,
+`dns.ingress_added`, `dns.ingress_removed`, `dns.conflict`, `settings.cloudflare_*`), without the
+token. The deployer reaches `api.cloudflare.com` over its `deployer-egress` network (shared with
+no app container); the console uses its existing egress for token verification only.
 
 ### 3. Add an app
 

@@ -10,12 +10,15 @@ import {
   emailSchema,
   envChangeSchema,
   envKeyFormatSchema,
+  cloudflareDomainsSchema,
+  cloudflareTokenSchema,
   githubTokenSchema,
   passkeyNameSchema,
   updateAppSchema,
 } from '../lib/validation.js';
 import * as account from './account.js';
 import * as apps from './apps.js';
+import * as cloudflare from './cloudflare.js';
 import * as platform from './platform.js';
 import * as settings from './settings.js';
 
@@ -200,6 +203,37 @@ export const APPROVAL_ACTIONS = {
     schema: z.strictObject({}),
     summary: () => 'Remove the GitHub token (deployments from GitHub stop working)',
     execute: async (ctx, who) => ({ result: await settings.deleteGithubToken(ctx, who) }),
+  }),
+  'cloudflare.set_token': def({
+    schema: z.strictObject({ token: cloudflareTokenSchema }),
+    mask: () => ({ token: MASK }),
+    summary: () => 'Replace the Cloudflare API token used to create and delete app DNS records',
+    execute: async (ctx, who, p) => {
+      const m = await cloudflare.setCloudflareToken(ctx, who, p.token);
+      return {
+        result: {
+          ok: true,
+          last4: m.last4,
+          checks: m.checks,
+          zones: m.zones.map((z) => z.name),
+          warnings: m.warnings,
+        },
+      };
+    },
+  }),
+  'cloudflare.delete_token': def({
+    schema: z.strictObject({}),
+    summary: () => 'Remove the Cloudflare API token (app DNS records are no longer created or deleted)',
+    execute: async (ctx, who) => ({ result: await cloudflare.deleteCloudflareToken(ctx, who) }),
+  }),
+  'cloudflare.set_domains': def({
+    schema: cloudflareDomainsSchema,
+    summary: (p) =>
+      `Enable app hostnames under the Cloudflare zones [${p.zones.join(', ') || 'none'}]` +
+      (p.default_domain
+        ? `; default domain of new apps: ${p.default_domain}`
+        : '; default domain: the platform base domain'),
+    execute: async (ctx, who, p) => ({ result: await cloudflare.setAppDomains(ctx, who, p) }),
   }),
   'admin.invite': def({
     schema: z.strictObject({ email: emailSchema, display_name: displayNameSchema }),

@@ -79,6 +79,18 @@ export const EnvSchema = z.object({
     .url()
     .transform((u) => u.replace(/\/+$/, ''))
     .default('https://api.github.com'),
+  /**
+   * Cloudflare DNS automation (deployer). The tunnel token is the connector token of the
+   * remotely-managed tunnel (only its account and tunnel ids are used, its secret is dropped).
+   * CLOUDFLARE_API_TOKEN is a fallback for headless installs: a token saved in the console wins.
+   */
+  CLOUDFLARE_TUNNEL_TOKEN: z.string().optional(),
+  CLOUDFLARE_API_TOKEN: z.string().max(512).optional(),
+  /** TEST ONLY: Cloudflare API base override. Refused when NODE_ENV=production. */
+  CLOUDFLARE_API_BASE: z
+    .url()
+    .transform((u) => u.replace(/\/+$/, ''))
+    .optional(),
   /** Repository sync interval (GitHub API polling; conditional requests keep it cheap). */
   DEPLOYER_POLL_SECONDS: z.coerce.number().int().min(5).max(86_400).default(120),
   DEPLOYER_BUILD_TIMEOUT_SECONDS: z.coerce.number().int().min(30).max(7200).default(900),
@@ -160,6 +172,9 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
   }
   if (parsed.data.NODE_ENV === 'production' && parsed.data.GITHUB_API_BASE !== 'https://api.github.com') {
     throw new Error('GITHUB_API_BASE must not be overridden in production');
+  }
+  if (parsed.data.NODE_ENV === 'production' && parsed.data.CLOUDFLARE_API_BASE) {
+    throw new Error('CLOUDFLARE_API_BASE must not be set in production');
   }
   return parsed.data;
 }

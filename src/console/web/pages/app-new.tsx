@@ -176,6 +176,13 @@ export function AppNewPage() {
   });
   const set = (p: Partial<AppForm>) => setForm({ ...form, ...p });
   const repos = useData(() => get<Repo[]>('/settings/github/repos'), []);
+  const domains = useData(
+    () =>
+      get<{ default_domain: string; domains: { domain: string; managed: boolean }[] }>('/settings/domains'),
+    [],
+  );
+  const [domain, setDomain] = useState<string | null>(null);
+  const effectiveDomain = domain ?? domains.data?.default_domain ?? null;
   const effectiveSlug = slugTouched ? slug : slugify(name);
   const slugValid = SLUG_RE.test(effectiveSlug);
   const filtered = useMemo(
@@ -189,7 +196,13 @@ export function AppNewPage() {
     setError(null);
     setBusy(true);
     try {
-      await post('/apps', { ...form, name, slug: effectiveSlug, repo_full_name: repo });
+      await post('/apps', {
+        ...form,
+        name,
+        slug: effectiveSlug,
+        repo_full_name: repo,
+        ...(effectiveDomain ? { domain: effectiveDomain } : {}),
+      });
       toast(`App ${name} created; first deployment queued.`);
       navigate(`/apps/${effectiveSlug}`);
     } catch (err) {
@@ -270,7 +283,10 @@ export function AppNewPage() {
               hint={
                 slugValid ? (
                   <>
-                    Hostname: <code>{effectiveSlug}.&lt;PLATFORM_BASE_DOMAIN&gt;</code>
+                    Hostname:{' '}
+                    <code>
+                      {effectiveSlug}.{effectiveDomain ?? '<PLATFORM_BASE_DOMAIN>'}
+                    </code>
                   </>
                 ) : (
                   '3–40 chars: a-z, 0-9, dashes; starts with a letter.'
@@ -288,6 +304,24 @@ export function AppNewPage() {
                 }}
               />
             </Field>
+            {(domains.data?.domains.length ?? 0) > 1 && (
+              <Field
+                label="Domain"
+                hint="Cloudflare-managed domains get their DNS record and tunnel route automatically."
+              >
+                <select
+                  value={effectiveDomain ?? ''}
+                  onChange={(e) => setDomain((e.target as HTMLSelectElement).value)}
+                >
+                  {domains.data!.domains.map((d) => (
+                    <option key={d.domain} value={d.domain}>
+                      {d.domain}
+                      {d.managed ? ' (DNS automatic)' : ' (wildcard DNS)'}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            )}
           </div>
         </Card>
         <Card title="Settings">

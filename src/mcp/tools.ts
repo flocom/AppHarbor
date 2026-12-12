@@ -13,6 +13,8 @@ import {
   emailSchema,
   envChangeSchema,
   envKeyFormatSchema,
+  cloudflareDomainsSchema,
+  cloudflareTokenSchema,
   githubTokenSchema,
   passkeyNameSchema,
   updateAppSchema,
@@ -20,6 +22,7 @@ import {
 import * as account from '../console/services/account.js';
 import * as apps from '../console/services/apps.js';
 import * as approvals from '../console/services/approvals.js';
+import * as cloudflare from '../console/services/cloudflare.js';
 import { dashboard, searchAudit } from '../console/services/dashboard.js';
 import * as platform from '../console/services/platform.js';
 import * as settings from '../console/services/settings.js';
@@ -232,7 +235,11 @@ export function buildMcpServer(ctx: McpCtx, principal: Principal, log: Logger, i
       if (deleted) return { deleted_apps: await apps.listDeletedApps(ctx) };
       const rows = await apps.listApps(ctx);
       return {
-        apps: rows.map(({ repo_full_name, ...a }) => ({ ...a, ...untrusted({ repo_full_name }) })),
+        apps: rows.map(({ repo_full_name, dns, ...a }) => ({
+          ...a,
+          dns_status: dns.status,
+          ...untrusted({ repo_full_name, dns_error: dns.last_error }),
+        })),
       };
     },
   );
@@ -242,7 +249,8 @@ export function buildMcpServer(ctx: McpCtx, principal: Principal, log: Logger, i
     {
       title: 'App details',
       description:
-        'Settings, current deployment, database and recent jobs of one app. For a deleted app that ' +
+        'Settings, current deployment, database, Cloudflare DNS status and recent jobs of one app. ' +
+        'For a deleted app that ' +
         'still reserves its slug (data kept): its reservation state (status "deleted").',
       annotations: RO,
     },
@@ -255,11 +263,13 @@ export function buildMcpServer(ctx: McpCtx, principal: Principal, log: Logger, i
       if (!live) return { deleted_app: await apps.getDeletedApp(ctx, s) };
       const d = await apps.appDetails(ctx, { slug: s, id: live.id });
       const { repo_full_name, ...app } = d.app;
+      const { last_error: dns_error, ...dns } = d.dns;
       return {
         app,
         database: d.database,
+        dns,
         jobs: d.jobs,
-        ...untrusted({ repo_full_name, current_deployment: d.current_deployment }),
+        ...untrusted({ repo_full_name, current_deployment: d.current_deployment, dns_error }),
       };
     },
   );
@@ -420,6 +430,36 @@ export function buildMcpServer(ctx: McpCtx, principal: Principal, log: Logger, i
   );
 
   tool(
+    'list_domains',
+    {
+      title: 'List app domains',
+      description:
+        'Domains new apps can be created under (create_app domain): PLATFORM_BASE_DOMAIN and the ' +
+        'Cloudflare zones the owner enabled, the default one, and the Cloudflare integration state ' +
+        '(never returns the token).',
+      annotations: RO,
+    },
+    z.object({}),
+    async () => {
+      const st = await cloudflare.cloudflareStatus(ctx);
+      const token = st.token.configured
+        ? { configured: true, source: st.token.source, last4: st.token.last4 }
+        : { configured: false };
+      return {
+        default_domain: st.default_domain,
+        domains: st.domains,
+        cloudflare: {
+          token,
+          dns_automation: st.deployer
+            ? { configured: st.deployer.configured, last_reconcile_at: st.deployer.last_reconcile_at }
+            : null,
+          ...untrusted({ error: st.deployer?.error ?? null }),
+        },
+      };
+    },
+  );
+
+  tool(
     'list_github_repos',
     {
       title: 'List GitHub repositories',
@@ -505,7 +545,9 @@ export function buildMcpServer(ctx: McpCtx, principal: Principal, log: Logger, i
       description:
         'Create an app from a GitHub repository (owner/name) and start its first deployment. The slug ' +
         'of a deleted app can be reused once its data was dropped (delete_app with drop_database, or ' +
-        'purge_deleted_app); until then create_app answers slug_taken with the reason.',
+        'purge_deleted_app); until then create_app answers slug_taken with the reason. Optional domain: ' +
+        'one of list_domains (default: the platform default domain); the app is served at ' +
+        '<slug>.<domain> and its DNS record is created automatically for Cloudflare-managed domains.',
       annotations: ACT,
     },
     createAppSchema,
@@ -770,6 +812,56 @@ export function buildMcpServer(ctx: McpCtx, principal: Principal, log: Logger, i
   );
 
   tool(
+    'retry_app_dns',
+    {
+      title: 'Retry app DNS',
+      description: 'Re-run the Cloudflare DNS sync (record + tunnel route) of an app now.',
+      annotations: ACT,
+    },
+    z.object({ slug }),
+    async ({ slug: s }) => cloudflare.retryAppDns(ctx, who, s),
+  );
+
+  tool(
+    'set_cloudflare_token',
+    {
+      title: 'Set Cloudflare API token',
+      description:
+        'Store the Cloudflare API token used to create and delete app DNS records (verified against ' +
+        'Cloudflare; never returned).' +
+        APPROVAL_NOTE,
+      annotations: ACT,
+    },
+    z.object({ token: cloudflareTokenSchema }),
+    async (p) => requestApproval(t, 'cloudflare.set_token', p),
+  );
+
+  tool(
+    'remove_cloudflare_token',
+    {
+      title: 'Remove Cloudflare API token',
+      description: 'Remove the Cloudflare API token (DNS automation stops; records stay).' + APPROVAL_NOTE,
+      annotations: DANGER,
+    },
+    z.object({}),
+    async () => requestApproval(t, 'cloudflare.delete_token', {}),
+  );
+
+  tool(
+    'set_app_domains',
+    {
+      title: 'Set app domains',
+      description:
+        'Choose the Cloudflare zones whose apex may hold app hostnames (<slug>.<zone>) and the default ' +
+        'domain of new apps (a zone, or the platform base domain). The full list replaces the current one.' +
+        APPROVAL_NOTE,
+      annotations: ACT,
+    },
+    cloudflareDomainsSchema,
+    async (p) => requestApproval(t, 'cloudflare.set_domains', p),
+  );
+
+  tool(
     'invite_admin',
     {
       title: 'Invite admin',
@@ -852,6 +944,9 @@ export const APPROVAL_TOOLS = [
   'upgrade_postgres',
   'set_github_token',
   'remove_github_token',
+  'set_cloudflare_token',
+  'remove_cloudflare_token',
+  'set_app_domains',
   'invite_admin',
   'disable_admin',
   'enable_admin',

@@ -10,6 +10,7 @@ import { buildConsoleApp, buildUnconfiguredApp } from './app.js';
 import type { ConsoleCtx } from './context.js';
 import { loadConsoleEnv, type ConsoleEnv } from './env.js';
 import { createAccessVerifier, insecureDevVerifier } from './lib/access-jwt.js';
+import { CLOUDFLARE_API, CloudflareApi } from '../platform/shared/cloudflare.js';
 import { GITHUB_API, GithubClient } from './lib/github.js';
 import { loadStatic } from './static.js';
 import { sweepSessions } from './routes/auth.js';
@@ -43,6 +44,11 @@ export function createConsoleContext(env: ConsoleEnv, overrides: Partial<Console
     github:
       overrides.github ??
       new GithubClient(globalThis.fetch.bind(globalThis), env.GITHUB_API_BASE ?? GITHUB_API),
+    cloudflare:
+      overrides.cloudflare ??
+      new CloudflareApi(globalThis.fetch.bind(globalThis), env.CLOUDFLARE_API_BASE ?? CLOUDFLARE_API, {
+        userAgent: 'appharbor-console',
+      }),
     now: overrides.now ?? (() => new Date()),
   };
 }

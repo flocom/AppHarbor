@@ -28,6 +28,14 @@ interface Detail {
   app: AppFull;
   current_deployment: Deployment | null;
   database: { db_name: string; role_name: string; created_at: string } | null;
+  dns?: {
+    status: 'pending' | 'active' | 'conflict' | 'error' | 'not_managed';
+    zone: string | null;
+    last_error: string | null;
+    attempts: number;
+    next_attempt_at: string | null;
+    synced_at: string | null;
+  };
   jobs: Pick<Job, 'id' | 'kind' | 'status' | 'created_at' | 'started_at' | 'finished_at' | 'requested_by'>[];
 }
 
@@ -78,7 +86,7 @@ export function AppDetailPage({ slug, tab }: { slug: string; tab: string }) {
           href: `/apps/${slug}${t === 'overview' ? '' : `/${t}`}`,
         }))}
       />
-      {active === 'overview' && <Overview detail={detail.data} />}
+      {active === 'overview' && <Overview detail={detail.data} reload={detail.reload} />}
       {active === 'deployments' && <Deployments app={app} />}
       {active === 'logs' && <Logs app={app} />}
       {active === 'env' && <EnvEditor app={app} />}
@@ -125,7 +133,73 @@ function AppActions({ detail, reload }: { detail: Detail; reload: () => Promise<
   );
 }
 
-function Overview({ detail }: { detail: Detail }) {
+const DNS_LABELS: Record<string, { tone: 'ok' | 'warn' | 'bad' | 'muted'; label: string }> = {
+  active: { tone: 'ok', label: 'active' },
+  pending: { tone: 'muted', label: 'pending' },
+  conflict: { tone: 'bad', label: 'conflict' },
+  error: { tone: 'warn', label: 'error (retrying)' },
+  not_managed: { tone: 'muted', label: 'wildcard (not managed)' },
+};
+
+function DnsCard({
+  app,
+  dns,
+  reload,
+}: {
+  app: Detail['app'];
+  dns: NonNullable<Detail['dns']>;
+  reload: () => unknown;
+}) {
+  const l = DNS_LABELS[dns.status] ?? { tone: 'muted' as const, label: dns.status };
+  return (
+    <Card title="DNS">
+      <dl class="kv kv-compact">
+        <dt>URL</dt>
+        <dd>
+          <a href={`https://${app.hostname}`} target="_blank" rel="noopener noreferrer">
+            https://{app.hostname}
+          </a>
+        </dd>
+        <dt>Status</dt>
+        <dd>
+          <Badge tone={l.tone}>{l.label}</Badge>
+          {dns.zone && <span class="muted small"> zone {dns.zone}</span>}
+        </dd>
+        {dns.last_error && (
+          <>
+            <dt>Detail</dt>
+            <dd class={dns.status === 'not_managed' ? 'muted small' : 'error-text'}>{dns.last_error}</dd>
+          </>
+        )}
+        {dns.next_attempt_at && (
+          <>
+            <dt>Next attempt</dt>
+            <dd>
+              <Time at={dns.next_attempt_at} />
+            </dd>
+          </>
+        )}
+        <dt>Last sync</dt>
+        <dd>
+          <Time at={dns.synced_at} />
+        </dd>
+      </dl>
+      <div class="form-actions">
+        <ActionButton
+          onClick={async () => {
+            await post(`/apps/${app.slug}/dns/retry`, {});
+            await reload();
+          }}
+          success="DNS sync queued."
+        >
+          Retry
+        </ActionButton>
+      </div>
+    </Card>
+  );
+}
+
+function Overview({ detail, reload }: { detail: Detail; reload: () => unknown }) {
   const { app, current_deployment: d, database, jobs } = detail;
   return (
     <div class="grid">
@@ -185,6 +259,7 @@ function Overview({ detail }: { detail: Detail }) {
           </dd>
         </dl>
       </Card>
+      {detail.dns && <DnsCard app={app} dns={detail.dns} reload={reload} />}
       <Card title="Recent jobs" class="span-3">
         {jobs.length ? (
           <div class="table-wrap">

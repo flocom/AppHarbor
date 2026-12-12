@@ -81,6 +81,11 @@ export const McpEnvSchema = z.object({
     .url()
     .transform((u) => u.replace(/\/+$/, ''))
     .optional(),
+  /** TEST/DEV ONLY: Cloudflare API base URL override. Refused when NODE_ENV=production. */
+  CLOUDFLARE_API_BASE: z
+    .url()
+    .transform((u) => u.replace(/\/+$/, ''))
+    .optional(),
   DRAIN_DELAY_MS: z.coerce.number().int().min(0).default(3000),
   SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().positive().default(15_000),
 });
@@ -129,6 +134,8 @@ export function loadMcpEnv(source: NodeJS.ProcessEnv = process.env): McpEnv {
   const e = parsed.data;
   const prod = e.NODE_ENV === 'production';
   if (prod && e.GITHUB_API_BASE) throw new Error('GITHUB_API_BASE is refused when NODE_ENV=production');
+  if (prod && e.CLOUDFLARE_API_BASE)
+    throw new Error('CLOUDFLARE_API_BASE is refused when NODE_ENV=production');
   for (const uri of e.MCP_ALLOWED_REDIRECT_URIS)
     if (!validRedirect(uri)) throw new Error(`MCP_ALLOWED_REDIRECT_URIS: not an absolute https URL: ${uri}`);
   for (const o of e.MCP_ALLOWED_ORIGINS) {

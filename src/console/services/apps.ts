@@ -9,6 +9,7 @@ import { guardRedis } from '../lib/redis-guard.js';
 import { appLogsKey, parseAppLogEntry } from '../lib/status.js';
 import type { createAppSchema, envChangeSchema, updateAppSchema } from '../lib/validation.js';
 import { appHostname, isValidEnvKey, isValidSlug } from '../lib/validation.js';
+import { dnsViews, resolveAppDomain } from './cloudflare.js';
 
 /**
  * Deployed apps: the single implementation behind the console routes (src/console/routes/apps.ts),
@@ -127,7 +128,7 @@ export async function getMutableApp(ctx: ServiceCtx, ref: AppRef) {
 }
 
 export async function listApps(ctx: ServiceCtx) {
-  return ctx.db
+  const rows = await ctx.db
     .selectFrom('deployed_apps as a')
     .leftJoin('deployments as d', 'd.id', 'a.current_deployment_id')
     .select([
@@ -156,6 +157,11 @@ export async function listApps(ctx: ServiceCtx) {
     .where('a.released_at', 'is', null)
     .orderBy('a.name')
     .execute();
+  const dns = await dnsViews(
+    ctx,
+    rows.map((r) => r.id),
+  );
+  return rows.map((r) => ({ ...r, dns: dns.get(r.id)! }));
 }
 
 // ---- deleted apps whose slug is still reserved ----
@@ -304,8 +310,11 @@ async function slugHolderReason(ctx: ServiceCtx, slug: string, hostname: string)
   };
 }
 
-export async function createApp(ctx: ServiceCtx, who: Actor, input: CreateAppInput) {
-  const hostname = appHostname(input.slug, ctx.env.PLATFORM_BASE_DOMAIN);
+export async function createApp(ctx: ServiceCtx, who: Actor, inputIn: CreateAppInput) {
+  const { domain: requested, ...input } = inputIn;
+  // PLATFORM_BASE_DOMAIN (wildcard mode, as before) or the apex of an enabled Cloudflare zone.
+  const domain = await resolveAppDomain(ctx, requested);
+  const hostname = appHostname(input.slug, domain);
   const appHostHost = ctx.env.PUBLIC_URL ? new URL(ctx.env.PUBLIC_URL).hostname.toLowerCase() : null;
   // Platform hostnames (console + MCP server under /mcp, app-host) can never be claimed by an app:
   // the proxy would route the platform's traffic (OAuth codes, bearer tokens) to the app.
@@ -329,7 +338,7 @@ export async function createApp(ctx: ServiceCtx, who: Actor, input: CreateAppInp
     ctx,
     who,
     'app.create',
-    { id, repo: input.repo_full_name, branch: input.branch ?? 'main', job: job.id },
+    { id, repo: input.repo_full_name, branch: input.branch ?? 'main', hostname, job: job.id },
     { slug: input.slug, id },
   );
   return { id, slug: input.slug, hostname, job_id: job.id };
@@ -360,6 +369,7 @@ export async function appDetails(ctx: ServiceCtx, slug: AppRef) {
     app,
     current_deployment: current ? deploymentView(current) : null,
     database: db ?? null,
+    dns: (await dnsViews(ctx, [app.id])).get(app.id)!,
     jobs,
   };
 }

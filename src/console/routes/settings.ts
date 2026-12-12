@@ -4,7 +4,8 @@ import type { ConsoleCtx } from '../context.js';
 import type { ConsoleHonoEnv } from '../types.js';
 import { requireStepUp } from '../middleware.js';
 import { actorFromRequest, body } from '../lib/http.js';
-import { githubTokenSchema } from '../lib/validation.js';
+import { cloudflareDomainsSchema, cloudflareTokenSchema, githubTokenSchema } from '../lib/validation.js';
+import * as cloudflare from '../services/cloudflare.js';
 import * as settings from '../services/settings.js';
 
 export {
@@ -35,6 +36,29 @@ export function settingsRoutes(ctx: ConsoleCtx) {
   );
 
   r.get('/github/repos', async (c) => c.json(await settings.listGithubRepos(ctx, actorFromRequest(c))));
+
+  // Cloudflare: token (write-only), enabled zones and default domain of new apps.
+  r.get('/cloudflare', async (c) => c.json(await cloudflare.cloudflareStatus(ctx)));
+
+  r.put('/cloudflare', stepUp, async (c) => {
+    const { token } = await body(c, z.object({ token: cloudflareTokenSchema }));
+    return c.json(await cloudflare.setCloudflareToken(ctx, actorFromRequest(c), token));
+  });
+
+  r.post('/cloudflare/check', async (c) =>
+    c.json(await cloudflare.checkCloudflareToken(ctx, actorFromRequest(c))),
+  );
+
+  r.delete('/cloudflare', stepUp, async (c) =>
+    c.json(await cloudflare.deleteCloudflareToken(ctx, actorFromRequest(c))),
+  );
+
+  r.put('/cloudflare/domains', stepUp, async (c) => {
+    const input = await body(c, cloudflareDomainsSchema);
+    return c.json(await cloudflare.setAppDomains(ctx, actorFromRequest(c), input));
+  });
+
+  r.get('/domains', async (c) => c.json(await cloudflare.listDomains(ctx)));
 
   return r;
 }

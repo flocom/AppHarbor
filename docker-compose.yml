@@ -565,6 +565,7 @@ services:
       BACKUP_S3_ACCESS_KEY_ID: masked
       BACKUP_S3_SECRET_ACCESS_KEY: masked
       CLOUDFLARE_TUNNEL_TOKEN: masked
+      CLOUDFLARE_API_TOKEN: masked
     volumes:
       - ./apps:/app/apps:ro
       - budget:/run/budget:ro
@@ -651,6 +652,7 @@ services:
       BACKUP_S3_ACCESS_KEY_ID: masked
       BACKUP_S3_SECRET_ACCESS_KEY: masked
       CLOUDFLARE_TUNNEL_TOKEN: masked
+      CLOUDFLARE_API_TOKEN: masked
     volumes:
       - ./apps:/app/apps:ro
       - budget:/run/budget:ro
@@ -753,6 +755,11 @@ services:
       TOKEN_ENCRYPTION_KEYS: ${TOKEN_ENCRYPTION_KEYS:?TOKEN_ENCRYPTION_KEYS must be set in .env}
       PLATFORM_BASE_DOMAIN: ${PLATFORM_BASE_DOMAIN:-}
       CONSOLE_HOSTNAME: ${CONSOLE_HOSTNAME:-}
+      # Cloudflare DNS automation: only the account + tunnel ids are read from the tunnel token
+      # (its secret is dropped at startup). The API token is optional here: one saved in the
+      # console (Settings > Cloudflare DNS) takes precedence.
+      CLOUDFLARE_TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
       # Role with CREATEDB CREATEROLE created by the cluster bootstrap (per-app databases).
       PG_PLATFORM_ADMIN_USER: platform_admin
       PG_PLATFORM_ADMIN_PASSWORD: ${PG_PLATFORM_ADMIN_PASSWORD:?PG_PLATFORM_ADMIN_PASSWORD must be set in .env}
@@ -789,8 +796,8 @@ services:
       - budget:/run/budget:ro
     tmpfs:
       - /tmp:size=16m,mode=1777
-    # platform: HAProxy (pg, redis; no internet). deployer-egress: GitHub API only (no route to
-    # the proxies, the app-hosts or the console).
+    # platform: HAProxy (pg, redis; no internet). deployer-egress: GitHub API and Cloudflare API
+    # (api.cloudflare.com) only (no route to the proxies, the app-hosts or the console).
     networks: [platform, deployer-egress]
     # It joins an app network only while probing a new container's health.
     labels:
@@ -857,12 +864,14 @@ services:
       CONSOLE_LOGIN_RATE_LIMIT_PER_MINUTE: ${CONSOLE_LOGIN_RATE_LIMIT_PER_MINUTE:-20}
       CONSOLE_PG_POOL_MAX: ${CONSOLE_PG_POOL_MAX:-3}
       MCP_GRANT_TTL_DAYS: ${MCP_GRANT_TTL_DAYS:-30}
+      # Optional (headless installs): a Cloudflare token saved in Settings takes precedence.
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
     volumes:
       - budget:/run/budget:ro
     tmpfs:
       - /tmp:size=16m,mode=1777
-    # platform: HAProxy (pg, redis). edge: reachable by the proxies + egress to api.github.com
-    # and the Cloudflare Access certs endpoint.
+    # platform: HAProxy (pg, redis). edge: reachable by the proxies + egress to api.github.com,
+    # api.cloudflare.com (token verification, zone list) and the Cloudflare Access certs endpoint.
     networks: [platform, edge]
     depends_on:
       # app-host-blue applies the SQL migrations (incl. the admin_* / platform tables) at boot.
@@ -980,7 +989,7 @@ networks:
     internal: true
   # Egress (Shopify APIs, Cloudflare edge) and the cloudflared -> proxy -> app-host / console hops.
   edge: {}
-  # Egress of the deployer only (GitHub API).
+  # Egress of the deployer only (GitHub API, Cloudflare API). No app container joins it.
   deployer-egress: {}
   # Deployed apps get one network each (appnet-<slug>, created by the deployer from
   # APPS_NETWORK_POOL), shared only with the two proxies and, if requested, the two HAProxy.

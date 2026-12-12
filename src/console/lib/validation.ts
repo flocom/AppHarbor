@@ -3,6 +3,7 @@ import {
   ENV_KEY_RE,
   SLUG_RE,
   appHostname as sharedAppHostname,
+  isValidHostname,
   validateBranch,
   validateEnvKey,
   validateEnvValue,
@@ -123,10 +124,32 @@ export const appSettingsSchema = z.strictObject({
   wants_redis: z.boolean(),
 });
 
+/** A bare DNS domain (lowercased, trailing dot dropped): app domains and Cloudflare zones. */
+export const domainSchema = z
+  .string()
+  .trim()
+  .max(253)
+  .transform((d) => d.toLowerCase().replace(/\.$/, ''))
+  .refine(isValidHostname, 'must be a bare domain such as example.com');
+
+/** `domain`: one of the enabled domains (PLATFORM_BASE_DOMAIN by default): the app is <slug>.<domain>. */
 export const createAppSchema = appSettingsSchema
   .partial()
   .required({ name: true })
-  .extend({ slug: slugSchema, repo_full_name: repoSchema });
+  .extend({ slug: slugSchema, repo_full_name: repoSchema, domain: domainSchema.optional() });
+
+/** Cloudflare API tokens: 40 printable characters in practice; no whitespace, bounded. */
+export const cloudflareTokenSchema = z
+  .string()
+  .trim()
+  .min(20, 'token too short')
+  .max(512, 'token too long')
+  .regex(/^[A-Za-z0-9_.-]+$/, 'unexpected characters in token');
+
+export const cloudflareDomainsSchema = z.strictObject({
+  zones: z.array(domainSchema).max(50),
+  default_domain: domainSchema.nullable().optional(),
+});
 
 export const updateAppSchema = appSettingsSchema.partial();
 

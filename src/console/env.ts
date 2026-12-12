@@ -74,6 +74,16 @@ export const ConsoleEnvSchema = z.object({
     .url()
     .transform((u) => u.replace(/\/+$/, ''))
     .optional(),
+  /**
+   * Optional Cloudflare API token for headless installs (a token saved in Settings wins). Same
+   * value as the deployer's CLOUDFLARE_API_TOKEN.
+   */
+  CLOUDFLARE_API_TOKEN: z.preprocess((v) => (v === '' ? undefined : v), z.string().max(512).optional()),
+  /** TEST/DEV ONLY: Cloudflare API base URL override. Refused when NODE_ENV=production. */
+  CLOUDFLARE_API_BASE: z
+    .url()
+    .transform((u) => u.replace(/\/+$/, ''))
+    .optional(),
   DRAIN_DELAY_MS: z.coerce.number().int().min(0).default(3000),
   SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().positive().default(15_000),
   /** Absolute lifetime of an AI connector grant approved in the console (MCP server). */
@@ -101,6 +111,8 @@ export function loadConsoleEnv(source: NodeJS.ProcessEnv = process.env): Console
     throw new Error('CONSOLE_DEV_INSECURE_NO_ACCESS is refused when NODE_ENV=production');
   if (prod && e.CONSOLE_DEV_ORIGIN) throw new Error('CONSOLE_DEV_ORIGIN is refused when NODE_ENV=production');
   if (prod && e.GITHUB_API_BASE) throw new Error('GITHUB_API_BASE is refused when NODE_ENV=production');
+  if (prod && e.CLOUDFLARE_API_BASE)
+    throw new Error('CLOUDFLARE_API_BASE is refused when NODE_ENV=production');
   const accessDisabled = e.CONSOLE_DEV_INSECURE_NO_ACCESS;
   if (accessDisabled) {
     if (!e.CONSOLE_DEV_ACCESS_EMAIL)

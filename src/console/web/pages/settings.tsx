@@ -220,6 +220,303 @@ function GithubCard() {
   );
 }
 
+interface CloudflareStatusView {
+  token:
+    | { configured: false }
+    | {
+        configured: true;
+        source: 'settings' | 'env';
+        last4: string | null;
+        valid?: boolean | null;
+        checks?: {
+          token_active: boolean;
+          zone_read: boolean;
+          dns_read: boolean;
+          tunnel_read: boolean | null;
+        } | null;
+        warnings?: string[];
+        zones_visible?: { name: string; dns_read: boolean }[];
+        checked_at?: string | null;
+        error?: string | null;
+        updated_at?: string;
+        updated_by?: string | null;
+      };
+  default_domain: string;
+  domains: { domain: string; source: 'platform' | 'cloudflare'; managed: boolean; is_default: boolean }[];
+  zones: { zone_id: string; zone_name: string; is_default: boolean }[];
+  deployer: {
+    configured: boolean;
+    token_source: string | null;
+    tunnel_id: string | null;
+    last_reconcile_at: string | null;
+    error: string | null;
+  } | null;
+}
+interface CloudflareCheck {
+  valid: boolean;
+  last4: string;
+  checks: { token_active: boolean; zone_read: boolean; dns_read: boolean; tunnel_read: boolean | null };
+  zones: { id: string; name: string; dns_read: boolean }[];
+  warnings: string[];
+  error: string | null;
+}
+
+const yesNo = (v: boolean | null | undefined) =>
+  v === true ? (
+    <Badge tone="ok">yes</Badge>
+  ) : v === false ? (
+    <Badge tone="bad">no</Badge>
+  ) : (
+    <Badge>not checked</Badge>
+  );
+
+function CloudflareCard() {
+  const { data, error, reload } = useData(() => get<CloudflareStatusView>('/settings/cloudflare'), []);
+  const [token, setToken] = useState('');
+  const [editing, setEditing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [check, setCheck] = useState<CloudflareCheck | null>(null);
+  const [picked, setPicked] = useState<string[] | null>(null);
+  const [def, setDef] = useState<string | null>(null);
+
+  const save = async (e: Event) => {
+    e.preventDefault();
+    setBusy(true);
+    setFormError(null);
+    try {
+      const r = await put<CloudflareCheck>('/settings/cloudflare', { token: token.trim() });
+      setCheck(r);
+      setToken('');
+      setEditing(false);
+      toast('Cloudflare token saved.');
+      await reload();
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'cloudflare_token_invalid')
+        setFormError(tokenError(err.data.reason as string));
+      else setFormError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!data)
+    return (
+      <Card title="Cloudflare DNS" class="span-3">
+        <ErrorBox error={error} />
+        <Loading />
+      </Card>
+    );
+  const t = data.token;
+  const zonesVisible =
+    check?.zones.map((z) => z.name) ??
+    (t.configured && t.zones_visible ? t.zones_visible.map((z) => z.name) : []);
+  const enabled = picked ?? data.zones.map((z) => z.zone_name);
+  const choices = [...new Set([...zonesVisible, ...data.zones.map((z) => z.zone_name)])].sort();
+  const base = data.domains.find((d) => d.source === 'platform')?.domain ?? '';
+  const currentDef = def ?? data.default_domain;
+  const checks = check?.checks ?? (t.configured ? t.checks : null);
+
+  return (
+    <Card title="Cloudflare DNS" class="span-3">
+      <ErrorBox error={error} />
+      <p class="muted small">
+        With a Cloudflare API token, the deployer creates (and deletes) the DNS record and the tunnel route of
+        each app under the domains you enable below. Without it, apps use the wildcard record of{' '}
+        <code>{base}</code> as before.
+      </p>
+      {t.configured ? (
+        <dl class="kv kv-compact">
+          <dt>Token</dt>
+          <dd>
+            <code>…{t.last4 ?? '????'}</code>{' '}
+            {t.source === 'env' ? (
+              <Badge>from CLOUDFLARE_API_TOKEN</Badge>
+            ) : t.valid === true ? (
+              <Badge tone="ok">verified</Badge>
+            ) : t.valid === false ? (
+              <Badge tone="bad">invalid</Badge>
+            ) : (
+              <Badge>not checked</Badge>
+            )}
+            {t.error && <span class="error-text"> {t.error}</span>}
+          </dd>
+          {checks && (
+            <>
+              <dt>Zone read</dt>
+              <dd>{yesNo(checks.zone_read)}</dd>
+              <dt>DNS edit</dt>
+              <dd>{yesNo(checks.dns_read)}</dd>
+              <dt>Tunnel edit</dt>
+              <dd>{yesNo(checks.tunnel_read)}</dd>
+            </>
+          )}
+          {t.checked_at && (
+            <>
+              <dt>Last checked</dt>
+              <dd>
+                <Time at={t.checked_at} />
+              </dd>
+            </>
+          )}
+          <dt>Deployer</dt>
+          <dd>
+            {data.deployer ? (
+              <>
+                {data.deployer.configured ? (
+                  <Badge tone="ok">active</Badge>
+                ) : (
+                  <Badge tone="warn">not active</Badge>
+                )}{' '}
+                {data.deployer.error && <span class="error-text">{data.deployer.error}</span>}
+                {data.deployer.last_reconcile_at && (
+                  <span class="muted small">
+                    {' '}
+                    last full check <Time at={data.deployer.last_reconcile_at} />
+                  </span>
+                )}
+              </>
+            ) : (
+              'not reported yet'
+            )}
+          </dd>
+        </dl>
+      ) : (
+        <div class="alert alert-warning">
+          No Cloudflare API token: app DNS records are managed by hand (wildcard).
+        </div>
+      )}
+      {(check?.warnings ?? (t.configured ? (t.warnings ?? []) : [])).map((w) => (
+        <p class="muted small" key={w}>
+          ⚠ {w}
+        </p>
+      ))}
+      <p class="muted small">
+        Create an API token (My Profile → API Tokens → Custom token) with exactly: <em>Zone → DNS → Edit</em>{' '}
+        and <em>Zone → Zone → Read</em> on the zones you use, and <em>Account → Cloudflare Tunnel → Edit</em>.
+        It is encrypted at rest and never shown again (only its last 4 characters).
+      </p>
+      {editing ? (
+        <form class="stack" onSubmit={save}>
+          <Field label="API token" hint="Saving verifies the token and asks for your passkey.">
+            <input
+              type="password"
+              autoComplete="off"
+              spellcheck={false}
+              value={token}
+              required
+              onInput={(e) => setToken((e.target as HTMLInputElement).value)}
+            />
+          </Field>
+          {formError && (
+            <p class="error-text" role="alert">
+              {formError}
+            </p>
+          )}
+          <div class="form-actions">
+            <button
+              type="button"
+              class="btn"
+              onClick={() => {
+                setEditing(false);
+                setToken('');
+                setFormError(null);
+              }}
+            >
+              Cancel
+            </button>
+            <button type="submit" class="btn btn-primary" disabled={busy || !token.trim()}>
+              {busy ? 'Verifying…' : 'Verify and save'}
+            </button>
+          </div>
+        </form>
+      ) : (
+        <div class="form-actions">
+          <button type="button" class="btn btn-primary" onClick={() => setEditing(true)}>
+            {t.configured && t.source === 'settings' ? 'Replace token' : 'Add token'}
+          </button>
+          {t.configured && (
+            <ActionButton
+              onClick={async () => {
+                setCheck(await post<CloudflareCheck>('/settings/cloudflare/check'));
+                await reload();
+              }}
+              success="Token verified."
+            >
+              Verify
+            </ActionButton>
+          )}
+          {t.configured && t.source === 'settings' && (
+            <ActionButton
+              class="btn-danger"
+              onClick={async () => {
+                if (!confirm('Remove the Cloudflare token? New app DNS records will no longer be created.'))
+                  return;
+                await del('/settings/cloudflare');
+                await reload();
+              }}
+              success="Cloudflare token removed."
+            >
+              Remove
+            </ActionButton>
+          )}
+        </div>
+      )}
+      {t.configured && (
+        <div class="stack">
+          <h3>Domains for apps</h3>
+          <p class="muted small">
+            Apps get <code>&lt;slug&gt;.&lt;domain&gt;</code>. Only zone apexes are offered: deeper names are
+            not covered by Cloudflare's Universal SSL. Use <em>Verify</em> to refresh the list of zones.
+          </p>
+          {choices.length === 0 ? (
+            <Empty>No zone visible to the token yet.</Empty>
+          ) : (
+            choices.map((z) => (
+              <label key={z} class="check">
+                <input
+                  type="checkbox"
+                  checked={enabled.includes(z)}
+                  onChange={(e) => {
+                    const on = (e.target as HTMLInputElement).checked;
+                    setPicked(on ? [...enabled, z] : enabled.filter((x) => x !== z));
+                    if (!on && currentDef === z) setDef(base);
+                  }}
+                />{' '}
+                {z}
+              </label>
+            ))
+          )}
+          <Field label="Default domain of new apps">
+            <select value={currentDef} onChange={(e) => setDef((e.target as HTMLSelectElement).value)}>
+              {[...new Set([base, ...enabled])].map((d) => (
+                <option key={d} value={d}>
+                  {d}
+                  {d === base ? ' (PLATFORM_BASE_DOMAIN)' : ''}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <div class="form-actions">
+            <ActionButton
+              class="btn-primary"
+              onClick={async () => {
+                await put('/settings/cloudflare/domains', { zones: enabled, default_domain: currentDef });
+                setPicked(null);
+                setDef(null);
+                await reload();
+              }}
+              success="Domains saved."
+            >
+              Save domains
+            </ActionButton>
+          </div>
+        </div>
+      )}
+    </Card>
+  );
+}
+
 function InviteForm({ onDone }: { onDone: () => void }) {
   const [email, setEmail] = useState('');
   const [name, setName] = useState('');
@@ -548,6 +845,7 @@ export function SettingsPage({ me }: { me: { email: string; display_name: string
       <PageHeader title="Settings" subtitle={`Signed in as ${me.display_name} (${me.email}).`} />
       <div class="grid">
         <GithubCard />
+        <CloudflareCard />
         <PasskeysCard />
         <SessionsCard />
         <AdminsCard />

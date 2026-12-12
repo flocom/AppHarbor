@@ -169,6 +169,40 @@ export interface DeployedAppsTable {
   released_at: Date | null;
 }
 
+// ---- Cloudflare DNS (migration 0007) ----
+
+export interface CloudflareZonesTable {
+  zone_id: string;
+  zone_name: string;
+  is_default: Generated<boolean>;
+  enabled_by: string | null;
+  enabled_at: Generated<Date>;
+}
+
+export type AppDnsStatus = 'pending' | 'active' | 'conflict' | 'error' | 'not_managed';
+
+export interface AppDnsTable {
+  app_id: string;
+  hostname: string;
+  zone_id: string | null;
+  zone_name: string | null;
+  status: Generated<AppDnsStatus>;
+  record_id: string | null;
+  /** True while a tunnel ingress rule added by the deployer routes this hostname. */
+  ingress_added: Generated<boolean>;
+  last_error: string | null;
+  attempts: Generated<number>;
+  next_attempt_at: Generated<Date>;
+  synced_at: Date | null;
+  updated_at: Generated<Date>;
+}
+
+export interface CloudflareIngressRulesTable {
+  hostname: string;
+  app_id: string;
+  added_at: Generated<Date>;
+}
+
 export interface AppEnvVarsTable {
   app_id: string;
   key: string;
@@ -380,6 +414,9 @@ export interface Database {
   mcp_auth_codes: McpAuthCodesTable;
   mcp_tokens: McpTokensTable;
   mcp_approvals: McpApprovalsTable;
+  cloudflare_zones: CloudflareZonesTable;
+  app_dns: AppDnsTable;
+  cloudflare_ingress_rules: CloudflareIngressRulesTable;
 }
 
 export type ShopRow = Selectable<ShopsTable>;

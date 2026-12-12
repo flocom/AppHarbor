@@ -5,6 +5,7 @@ import { createEnrollment } from '../../../src/console/lib/store.js';
 import { buildMcpApp } from '../../../src/mcp/app.js';
 import { createMcpContext } from '../../../src/mcp/context.js';
 import { loadMcpEnv } from '../../../src/mcp/env.js';
+import { CloudflareApi } from '../../../src/platform/shared/cloudflare.js';
 import { SoftAuthenticator } from '../../helpers/soft-authenticator.js';
 import { HOST, ORIGIN, setupConsole } from '../console/setup.js';
 
@@ -46,8 +47,11 @@ export const githubFetch: typeof fetch = async (input, init) => {
 export const sha256b64u = (s: string) => createHash('sha256').update(s).digest('base64url');
 
 /** Console + MCP server on the real test Postgres/Redis, an enrolled owner with a soft passkey. */
-export async function setupMcp(overrides: Record<string, string> = {}) {
-  const consoleEnv = await setupConsole(githubFetch);
+export async function setupMcp(
+  overrides: Record<string, string> = {},
+  setupOpts: { cloudflare?: CloudflareApi } = {},
+) {
+  const consoleEnv = await setupConsole(githubFetch, setupOpts);
   const key = new SoftAuthenticator(ORIGIN, HOST);
   await consoleEnv.ctx.db.insertInto('admin_users').values({ email: ADMIN, display_name: 'Owner' }).execute();
   const owner = consoleEnv.client(ADMIN);
@@ -83,6 +87,7 @@ export async function setupMcp(overrides: Record<string, string> = {}) {
       // The console decrypts what the MCP server encrypts (approval parameters).
       ring: consoleEnv.ctx.ring,
       github: ctxOverrides.github ?? new GithubClient(githubFetch, 'https://github.test'),
+      cloudflare: setupOpts.cloudflare ?? new CloudflareApi(githubFetch, 'https://cloudflare.test/client/v4'),
     });
     const { app, close } = buildMcpApp(ctx);
     /** fetch() routed to the in-process app, with the Host a real proxy would send. */

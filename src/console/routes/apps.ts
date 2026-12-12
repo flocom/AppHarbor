@@ -8,6 +8,7 @@ import { isStepUpFresh } from '../lib/session.js';
 import { stepUpAt } from '../lib/store.js';
 import { REF_RE, createAppSchema, envChangeSchema, updateAppSchema } from '../lib/validation.js';
 import * as apps from '../services/apps.js';
+import * as cloudflare from '../services/cloudflare.js';
 
 export { envAad, deploymentView } from '../services/apps.js';
 
@@ -99,6 +100,11 @@ export function appRoutes(ctx: ConsoleCtx) {
 
   r.post('/:slug/restart', async (c) =>
     c.json(await apps.restartApp(ctx, actorFromRequest(c), slugOf(c)), 202),
+  );
+
+  // Re-run the Cloudflare DNS sync of the app now (the deployer does the work).
+  r.post('/:slug/dns/retry', async (c) =>
+    c.json(await cloudflare.retryAppDns(ctx, actorFromRequest(c), slugOf(c)), 202),
   );
 
   r.post('/:slug/delete', stepUp, async (c) => {

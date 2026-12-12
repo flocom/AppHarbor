@@ -28,12 +28,47 @@ from claude.ai (MCP)", "Security of the deployer"). In short:
 | Console                        | Unauthorised administration                                    | Cloudflare Access JWT verification, then passkeys (WebAuthn) with step-up for sensitive actions, strict CSRF checks, rate limits, audit log; the console never talks to Docker                                                                                                                                                                                                                                                                                         |
 | Remote MCP server (claude.ai)  | Stolen token, rogue client, prompt injection, consent phishing | OAuth 2.1 with PKCE S256, registration limited to allow-listed redirect URIs, consent and every sensitive action approved with a passkey in the console (behind Access), hashed single-use codes, 1 h access tokens, rotating refresh tokens with reuse detection, 30-day absolute expiry, revocation from the console, untrusted data wrapped, per-connector rate limits, every tool call audited; the MCP service holds no Docker socket and no superuser credential |
 | Secrets                        | Leak through logs, the browser or the database                 | Secrets encrypted at rest (`TOKEN_ENCRYPTION_KEYS`), never returned to the browser, redacted from build / deploy / runtime logs; `.env` is mode 0600 and never committed                                                                                                                                                                                                                                                                                               |
+| Cloudflare DNS automation      | Hijacked or deleted DNS records, tunnel misrouting, token leak | Token write-only (step-up in the console, owner approval over MCP), encrypted at rest, only its last 4 characters shown; minimal permissions (DNS Edit + Zone Read on chosen zones, Tunnel Edit); fixed API base, ids validated before use, no user-supplied URL; only records commented `appharbor:app:<app id>` and tracked ingress rules are ever changed or removed; every change audited                                                                          |
 | Shopify webhooks and requests  | Forged requests                                                | HMAC verification of webhooks and app proxy requests, session token (JWT) verification                                                                                                                                                                                                                                                                                                                                                                                 |
 | Supply chain (image, CI, deps) | Tampered or vulnerable release reaching hosts                  | Actions pinned to commit SHAs, least-privilege workflow tokens, `npm ci --ignore-scripts`, `npm audit` on production dependencies, a 7-day delay on dependency updates, Trivy scan of both architectures, SBOM and provenance, cosign keyless signature verified by the updater before any rollout                                                                                                                                                                     |
 | Availability                   | Bad release, resource exhaustion                               | Blue/green rollout with health checks and automatic rollback; memory budget and systemd slice; per-app PID, memory and CPU limits                                                                                                                                                                                                                                                                                                                                      |
 
 Out of scope: the security of Cloudflare, GitHub and the cloud provider themselves, and code
 inside the apps you deploy (it is isolated, not reviewed).
+
+### Cloudflare DNS automation
+
+Optional (see README, _Automatic DNS with the Cloudflare API_). The Cloudflare API token can edit
+DNS in the zones it is scoped to and the account's tunnel configuration, so it is handled like the
+GitHub token, with more restrictions:
+
+- **Storage and exposure**: `platform_settings.cloudflare_api_token`, AES-256-GCM with the AAD
+  `setting:cloudflare_api_token`; never logged, never in an audit row, never returned to the
+  browser or to the MCP server (both only see its last 4 characters and the verified checks).
+  Setting or removing it needs a passkey step-up in the console, or an owner approval over MCP
+  (`set_cloudflare_token` keeps the pending token encrypted in the approval, like
+  `set_github_token`). `CLOUDFLARE_API_TOKEN` in `.env` is a headless fallback, passed to the
+  deployer and the console only and masked for the app-hosts and workers.
+- **Tunnel token**: the deployer reads the account and tunnel ids from `CLOUDFLARE_TUNNEL_TOKEN`
+  and drops its secret (`s`) immediately; both variables are removed from its environment.
+- **Requests**: only to `https://api.cloudflare.com/client/v4` (an override is a test aid refused
+  in production), redirects refused, a timeout on every request, `429` honours `Retry-After`,
+  bounded retries, every id checked against a strict pattern before it is put in a path, every
+  input validated with Zod. Text returned by Cloudflare is sanitised, capped, and returned over MCP
+  inside the untrusted-data envelope.
+- **Ownership**: a DNS record is the platform's only if its comment is
+  `appharbor:app:<app id>`; one with any other comment makes the app `conflict` and is never
+  modified. Deletes match the app id, so a job replayed for an old app cannot remove the records of
+  a new app that reused its slug (and a replayed delete of a released app is refused before
+  anything runs). Tunnel ingress rules are only added before the catch-all, every other rule and
+  setting is preserved, and only rules recorded in `cloudflare_ingress_rules` are removed, when no
+  live app uses the hostname. The tunnel configuration is read-modify-written under a PostgreSQL
+  advisory lock and re-read to verify it.
+- **Network**: the deployer reaches the API through its `deployer-egress` network, which no app
+  container joins; tenant containers get no new reach. A DNS failure never fails a deployment.
+- **Domains**: apps only get `<slug>.<domain>` for `PLATFORM_BASE_DOMAIN` or the apex of a zone
+  the owner enabled (step-up / approval); the existing hostname checks (reserved slugs, the
+  platform's own hostnames, uniqueness) still apply.
 
 ### Remote MCP server
 
@@ -54,7 +89,7 @@ secret:
   back or restart apps, change non-secret settings and variables, create apps, check updates and
   start a backup. It **cannot** reveal or change a secret, delete an app or purge a deleted app's
   data, change an app's code
-  source, touch the GitHub token, administrators or passkeys, apply updates, upgrade PostgreSQL or
+  source, touch the GitHub or Cloudflare token or the app domains, administrators or passkeys, apply updates, upgrade PostgreSQL or
   sign out sessions: those create an approval that only the connector's owner can approve with a
   passkey on the console. Deploying a ref that is neither the app's branch nor a commit it already
   ran (a fork commit, a pull-request head) and setting a variable that changes how the runtime

@@ -5,6 +5,7 @@ import type { DB } from '../db/client.js';
 import type { KeyRing } from '../lib/crypto.js';
 import { GITHUB_API, GithubClient } from '../console/lib/github.js';
 import { createDb } from '../db/client.js';
+import { CLOUDFLARE_API, CloudflareApi } from '../platform/shared/cloudflare.js';
 import { keyRingFrom } from '../lib/crypto.js';
 import { createRedis } from '../lib/redis.js';
 import type { McpEnv } from './env.js';
@@ -17,6 +18,7 @@ export interface McpCtx {
   redis: Redis;
   ring: KeyRing;
   github: GithubClient;
+  cloudflare: CloudflareApi;
   now: () => Date;
 }
 
@@ -43,6 +45,11 @@ export function createMcpContext(env: McpEnv, overrides: Partial<McpCtx> = {}): 
     github:
       overrides.github ??
       new GithubClient(globalThis.fetch.bind(globalThis), env.GITHUB_API_BASE ?? GITHUB_API),
+    cloudflare:
+      overrides.cloudflare ??
+      new CloudflareApi(globalThis.fetch.bind(globalThis), env.CLOUDFLARE_API_BASE ?? CLOUDFLARE_API, {
+        userAgent: 'appharbor-mcp',
+      }),
     now: overrides.now ?? (() => new Date()),
   };
 }

@@ -12,6 +12,13 @@ import { logger } from '../lib/logger.js';
 import { createRedis } from '../lib/redis.js';
 import { adminSocketsFrom, CaddyAdminProxy } from '../platform/deployer/caddy.js';
 import { Deployer } from '../platform/deployer/deployer.js';
+import { DnsManager } from '../platform/deployer/dns.js';
+import {
+  CLOUDFLARE_API,
+  CloudflareApi,
+  parseTunnelToken,
+  type TunnelRef,
+} from '../platform/shared/cloudflare.js';
 import { DockerRuntime } from '../platform/deployer/docker-runtime.js';
 import { GithubClient } from '../platform/deployer/github.js';
 import { httpProber } from '../platform/deployer/prober.js';
@@ -130,6 +137,35 @@ async function main() {
     appsPort: e.APPS_REDIS_PORT,
   });
 
+  // Cloudflare DNS automation: only the account and tunnel ids of the tunnel token are kept (its
+  // secret is never stored nor logged); both tokens are removed from this process's environment.
+  let tunnel: TunnelRef | null = null;
+  let tunnelError: string | null = null;
+  if (e.CLOUDFLARE_TUNNEL_TOKEN) {
+    try {
+      tunnel = parseTunnelToken(e.CLOUDFLARE_TUNNEL_TOKEN);
+    } catch (err) {
+      tunnelError = (err as Error).message;
+      logger.warn(tunnelError);
+    }
+  } else tunnelError = 'CLOUDFLARE_TUNNEL_TOKEN is not set: DNS automation is off';
+  delete process.env.CLOUDFLARE_TUNNEL_TOKEN;
+  delete process.env.CLOUDFLARE_API_TOKEN;
+  const reservedHostnames = [
+    new URL(e.PUBLIC_URL).hostname,
+    // The console, which also serves the MCP server under /mcp (OAuth codes, bearer tokens).
+    ...(e.CONSOLE_HOSTNAME ? [e.CONSOLE_HOSTNAME] : []),
+  ];
+  const dns = new DnsManager({
+    db,
+    ring,
+    api: new CloudflareApi(globalThis.fetch.bind(globalThis), e.CLOUDFLARE_API_BASE ?? CLOUDFLARE_API, {
+      userAgent: 'appharbor-deployer',
+    }),
+    log: logger,
+    config: { tunnel, tunnelError, envToken: e.CLOUDFLARE_API_TOKEN || null, reservedHostnames },
+  });
+
   const deployer = new Deployer({
     db,
     redis,
@@ -169,12 +205,9 @@ async function main() {
       networkPrefix: e.APPS_NETWORK_PREFIX,
       memBudgetMb: e.APPS_MEM_BUDGET_MB ?? 2048,
       selfContainer: process.env.DEPLOYER_SELF_CONTAINER || process.env.HOSTNAME || null,
-      reservedHostnames: [
-        new URL(e.PUBLIC_URL).hostname,
-        // The console, which also serves the MCP server under /mcp (OAuth codes, bearer tokens).
-        ...(e.CONSOLE_HOSTNAME ? [e.CONSOLE_HOSTNAME] : []),
-      ],
+      reservedHostnames,
     },
+    dns,
   });
 
   let stopping = false;

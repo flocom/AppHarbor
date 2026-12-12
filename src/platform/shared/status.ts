@@ -30,6 +30,18 @@ export interface DeployerAppStatus {
   last_polled_sha: string | null;
 }
 
+/** Cloudflare DNS automation (no secret: ids of the account and tunnel are not credentials). */
+export interface CloudflareStatus {
+  /** A token (console Settings or CLOUDFLARE_API_TOKEN) and a tunnel are both available. */
+  configured: boolean;
+  token_source: 'settings' | 'env' | null;
+  account_id: string | null;
+  tunnel_id: string | null;
+  last_reconcile_at: string | null;
+  /** Last integration-wide problem (missing tunnel token, API unreachable, ...). */
+  error: string | null;
+}
+
 export interface DeployerStatus {
   version: 1;
   started_at: string;
@@ -49,6 +61,8 @@ export interface DeployerStatus {
   /** Hardening steps that could not be applied (e.g. REVOKE CONNECT on the platform database). */
   warnings: string[];
   running_jobs: string[];
+  /** Absent when the deployer predates the Cloudflare integration. */
+  cloudflare?: CloudflareStatus;
 }
 
 export async function readDeployerStatus(

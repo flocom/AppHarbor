@@ -87,8 +87,8 @@ beforeAll(async () => {
   // J: a live app, and a done drop job of ANOTHER app id (must not release J).
   await addApp('live', false);
   await deleteJob(ids['drop-ok']!, true);
-  // The update: 0006 on top.
-  expect(await migrate(pool, resolve('migrations'))).toEqual(['0006_slug_release.sql']);
+  // The update: 0006 on top (and the later migrations, which do not touch these rows).
+  expect((await migrate(pool, resolve('migrations')))[0]).toBe('0006_slug_release.sql');
 });
 
 afterAll(async () => {
