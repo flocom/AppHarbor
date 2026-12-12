@@ -26,6 +26,7 @@ export const RESERVED_SLUGS: ReadonlySet<string> = new Set([
   'internal',
   'localhost',
   'mail',
+  'mcp',
   'proxy',
   'status',
   'www',

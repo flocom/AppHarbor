@@ -12,6 +12,7 @@ import { BuiltinDetailPage, BuiltinPage } from './pages/builtin';
 import { PlatformPage } from './pages/platform';
 import { SettingsPage } from './pages/settings';
 import { AuditPage } from './pages/audit';
+import { ApprovalsPage, ConnectorsPage, ConsentPage } from './pages/mcp';
 
 export interface Status {
   email: string;
@@ -71,6 +72,8 @@ const NAV = [
   { href: '/apps', label: 'Apps', match: (p: string) => p.startsWith('/apps') },
   { href: '/builtin', label: 'Built-in apps', match: (p: string) => p.startsWith('/builtin') },
   { href: '/platform', label: 'Platform', match: (p: string) => p.startsWith('/platform') },
+  { href: '/approvals', label: 'Approvals', match: (p: string) => p.startsWith('/approvals') },
+  { href: '/connectors', label: 'AI connectors', match: (p: string) => p.startsWith('/connectors') },
   { href: '/settings', label: 'Settings', match: (p: string) => p.startsWith('/settings') },
   { href: '/audit', label: 'Audit log', match: (p: string) => p.startsWith('/audit') },
 ];
@@ -102,6 +105,27 @@ function useUpdateSummary(path: string): UpdateSummary | null {
   return summary;
 }
 
+/** Pending MCP approvals of the signed-in admin (nav badge), polled like the update summary. */
+function usePendingApprovals(path: string): number {
+  const [n, setN] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    const load = () => {
+      if (document.visibilityState === 'hidden') return;
+      get<{ pending: number }>('/approvals/count')
+        .then((r) => alive && setN(r.pending))
+        .catch(() => undefined);
+    };
+    load();
+    const t = setInterval(load, 15_000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [path]);
+  return n;
+}
+
 function UpdateBadge({ summary }: { summary: UpdateSummary | null }) {
   if (!summary) return null;
   const running = summary.active_job_id !== null;
@@ -126,6 +150,7 @@ function Shell({ status, onLogout }: { status: Status; onLogout: () => void }) {
   useEffect(() => setMenuOpen(false), [path]);
   const updates = useUpdateSummary(path);
   const updateCount = updates?.available.length ?? 0;
+  const pendingApprovals = usePendingApprovals(path);
   let page;
   let m: RegExpMatchArray | null;
   if (path === '/') page = <DashboardPage />;
@@ -138,6 +163,9 @@ function Shell({ status, onLogout }: { status: Status; onLogout: () => void }) {
   else if (path === '/platform') page = <PlatformPage />;
   else if (path === '/settings') page = <SettingsPage me={status} />;
   else if (path === '/audit') page = <AuditPage />;
+  else if (path === '/approvals') page = <ApprovalsPage />;
+  else if ((m = path.match(/^\/approvals\/([0-9a-f-]{36})\/?$/))) page = <ApprovalsPage id={m[1]!} />;
+  else if (path === '/connectors') page = <ConnectorsPage />;
   else page = <p>Page not found.</p>;
   return (
     <div class="shell">
@@ -181,6 +209,11 @@ function Shell({ status, onLogout }: { status: Status; onLogout: () => void }) {
             {n.href === '/platform' && updateCount > 0 ? (
               <span class="nav-count" aria-label={`${updateCount} updates available`}>
                 {updateCount}
+              </span>
+            ) : null}
+            {n.href === '/approvals' && pendingApprovals > 0 ? (
+              <span class="nav-count" aria-label={`${pendingApprovals} approvals waiting`}>
+                {pendingApprovals}
               </span>
             ) : null}
           </Link>
@@ -251,6 +284,7 @@ function App() {
   if (path === '/enroll')
     return <EnrollPage status={s} onDone={() => void refresh().then(() => navigate('/', true))} />;
   if (!s.authenticated) return <LoginPage status={s} onDone={() => void refresh()} />;
+  if (path === '/oauth/authorize') return <ConsentPage />;
   return (
     <Shell
       status={s}

@@ -84,9 +84,10 @@ export async function verifyRegistration(
 
 export async function authenticationOptions(
   ctx: ConsoleCtx,
-  purpose: Extract<ChallengePurpose, 'login' | 'stepup'>,
+  purpose: Extract<ChallengePurpose, 'login' | 'stepup' | 'confirm'>,
   email: string,
   passkeys: PasskeyRow[],
+  binding?: string,
 ) {
   const options = await generateAuthenticationOptions({
     rpID: ctx.env.rpId,
@@ -94,8 +95,18 @@ export async function authenticationOptions(
     userVerification: 'required',
     timeout: TIMEOUT_MS,
   });
-  await saveChallenge(ctx.redis, purpose, email, options.challenge);
+  await saveChallenge(ctx.redis, purpose, challengeSubject(purpose, email, binding), options.challenge);
   return options;
+}
+
+/**
+ * 'confirm' assertions approve ONE object (an MCP approval, an OAuth consent): the challenge is
+ * stored under that object, so an assertion made for one can never be replayed for another.
+ */
+function challengeSubject(purpose: ChallengePurpose, email: string, binding?: string): string {
+  if (purpose !== 'confirm') return email;
+  if (!binding || !/^[a-z]+:[A-Za-z0-9_-]{1,64}$/.test(binding)) throw new Error('confirm needs a binding');
+  return `${email}#${binding}`;
 }
 
 /**
@@ -104,11 +115,16 @@ export async function authenticationOptions(
  */
 export async function verifyAuthentication(
   ctx: ConsoleCtx,
-  purpose: Extract<ChallengePurpose, 'login' | 'stepup'>,
+  purpose: Extract<ChallengePurpose, 'login' | 'stepup' | 'confirm'>,
   user: { id: string; email: string },
   response: AuthenticationResponseJSON,
+  binding?: string,
 ): Promise<{ credentialId: string } | null> {
-  const expectedChallenge = await takeChallenge(ctx.redis, purpose, user.email);
+  const expectedChallenge = await takeChallenge(
+    ctx.redis,
+    purpose,
+    challengeSubject(purpose, user.email, binding),
+  );
   if (!expectedChallenge) return null;
   if (typeof response?.id !== 'string' || response.id.length > 1024) return null;
   const pk = await ctx.db

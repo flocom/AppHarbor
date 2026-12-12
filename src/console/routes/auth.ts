@@ -40,7 +40,7 @@ import { passkeyNameSchema } from '../lib/validation.js';
 import { guardRedis } from '../lib/redis-guard.js';
 
 /** Opaque WebAuthn JSON from @simplewebauthn/browser; validated by the library itself. */
-const credentialJson = z
+export const credentialJson = z
   .object({ id: z.string().max(1024), rawId: z.string().max(1024), type: z.literal('public-key') })
   .passthrough();
 
@@ -62,7 +62,7 @@ export async function passkeysOf(ctx: ConsoleCtx, userId: string) {
     .execute();
 }
 
-async function loginGuard(ctx: ConsoleCtx, c: C): Promise<void> {
+export async function loginGuard(ctx: ConsoleCtx, c: C): Promise<void> {
   const email = c.get('accessEmail');
   // Fail closed: without Redis there is no challenge store either (503 via app.onError).
   const rl = await guardRedis(ctx.redis, () =>
@@ -84,7 +84,7 @@ async function loginGuard(ctx: ConsoleCtx, c: C): Promise<void> {
   }
 }
 
-async function failed(ctx: ConsoleCtx, c: C, action: string): Promise<never> {
+export async function failed(ctx: ConsoleCtx, c: C, action: string): Promise<never> {
   const n = await recordFailure(ctx.redis, c.get('accessEmail'));
   c.get('log').warn({ action, failures: n }, 'passkey verification failed');
   await audit(ctx, c, `auth.${action}_failed`, { failures: n });

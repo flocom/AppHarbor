@@ -137,6 +137,13 @@ const STATUS_TONES: Record<string, Tone> = {
   deleting: 'warn',
   failed: 'bad',
   unhealthy: 'bad',
+  pending: 'warn',
+  executing: 'info',
+  executed: 'ok',
+  rejected: 'muted',
+  expired: 'muted',
+  active: 'ok',
+  revoked: 'muted',
 };
 
 export function StatusBadge({ status }: { status: string | null | undefined }) {

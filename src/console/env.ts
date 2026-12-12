@@ -76,6 +76,8 @@ export const ConsoleEnvSchema = z.object({
     .optional(),
   DRAIN_DELAY_MS: z.coerce.number().int().min(0).default(3000),
   SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().positive().default(15_000),
+  /** Absolute lifetime of an AI connector grant approved in the console (MCP server). */
+  MCP_GRANT_TTL_DAYS: z.coerce.number().int().min(1).max(90).default(30),
 });
 
 export type ConsoleEnv = z.infer<typeof ConsoleEnvSchema> & {

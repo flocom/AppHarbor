@@ -20,6 +20,7 @@ export const UPDATE_COMPONENTS = [
   'worker',
   'deployer',
   'console',
+  'mcp',
   'proxy',
   'postgres',
   'redis',

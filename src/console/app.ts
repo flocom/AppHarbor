@@ -19,6 +19,7 @@ import { builtinRoutes } from './routes/builtin.js';
 import { dashboardRoutes } from './routes/dashboard.js';
 import { platformRoutes } from './routes/platform.js';
 import { settingsRoutes } from './routes/settings.js';
+import { mcpConsoleRoutes } from './routes/mcp.js';
 import { staticRoutes, type StaticBundle } from './static.js';
 import { RedisUnavailableError } from './lib/redis-guard.js';
 
@@ -59,6 +60,7 @@ export function buildConsoleApp(ctx: ConsoleCtx, bundle: StaticBundle) {
   authed.route('/builtin', builtinRoutes(ctx));
   authed.route('/platform', platformRoutes(ctx));
   authed.route('/settings', settingsRoutes(ctx));
+  authed.route('/', mcpConsoleRoutes(ctx));
   api.route('/', authed);
   api.all('*', (c) => c.json({ error: 'not_found' }, 404));
   app.route('/api', api);

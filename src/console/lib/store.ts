@@ -5,7 +5,8 @@ import { STEP_UP_WINDOW_MS } from './session.js';
 
 /**
  * Short-lived security state kept in Redis (shared by every console process):
- *   console:chal:<purpose>:<email>   WebAuthn challenge, 5 min, single use (GETDEL)
+ *   console:chal:<purpose>:<email>   WebAuthn challenge, 5 min, single use (GETDEL); purpose
+ *                                    'confirm' is keyed <email>#<object> (one approval / consent)
  *   console:enroll:<sha256(code)>    one-time enrollment code -> {email, by}, 15 min, single use
  *   console:stepup:<token_hash>      time of the last passkey assertion of a session, 5 min
  *   console:fail:<id> / lock:<id>    failed-attempt counter and lockout
@@ -13,7 +14,7 @@ import { STEP_UP_WINDOW_MS } from './session.js';
 export const CHALLENGE_TTL_S = 300;
 export const ENROLL_TTL_S = 15 * 60;
 
-export type ChallengePurpose = 'login' | 'enroll' | 'stepup' | 'add-passkey';
+export type ChallengePurpose = 'login' | 'enroll' | 'stepup' | 'add-passkey' | 'confirm';
 
 const chalKey = (purpose: ChallengePurpose, email: string) => `console:chal:${purpose}:${email}`;
 

@@ -38,7 +38,7 @@ export function loadStatic(dir: string): StaticBundle {
 }
 
 const SPA_ROUTE =
-  /^\/(?:|login|enroll|apps(?:\/[a-z0-9-]{1,40}(?:\/[a-z-]{1,20})?)?|apps-new|builtin(?:\/[a-z0-9-]{1,40})?|platform|settings|audit)\/?$/;
+  /^\/(?:|login|enroll|apps(?:\/[a-z0-9-]{1,40}(?:\/[a-z-]{1,20})?)?|apps-new|builtin(?:\/[a-z0-9-]{1,40})?|platform|settings|audit|approvals(?:\/[0-9a-f-]{36})?|connectors|oauth\/authorize)\/?$/;
 
 export function staticRoutes(bundle: StaticBundle) {
   const r = new Hono<ConsoleHonoEnv>();

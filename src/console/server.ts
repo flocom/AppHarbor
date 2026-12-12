@@ -13,6 +13,7 @@ import { createAccessVerifier, insecureDevVerifier } from './lib/access-jwt.js';
 import { GITHUB_API, GithubClient } from './lib/github.js';
 import { loadStatic } from './static.js';
 import { sweepSessions } from './routes/auth.js';
+import { sweepApprovals } from './services/approvals.js';
 
 export function createConsoleContext(env: ConsoleEnv, overrides: Partial<ConsoleCtx> = {}): ConsoleCtx {
   const { db, pool } =
@@ -100,6 +101,7 @@ async function main(): Promise<void> {
   const sweep = () =>
     void sweepSessions(ctx)
       .then((n) => n && log.info({ deleted: n }, 'expired console sessions removed'))
+      .then(() => sweepApprovals(ctx))
       .catch((e: unknown) => log.warn({ err: (e as Error).message }, 'session cleanup failed'));
   setTimeout(sweep, 60_000).unref();
   setInterval(sweep, 3600_000).unref();

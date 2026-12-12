@@ -61,6 +61,16 @@ export async function stepUp(): Promise<void> {
   await raw('POST', '/auth/stepup/verify', { response });
 }
 
+/**
+ * Passkey confirmation bound to ONE object (an MCP approval or an OAuth consent): the server
+ * issues a challenge for that object only and executes on the verified assertion.
+ */
+export async function confirmWithPasskey<T>(optionsPath: string, confirmPath: string): Promise<T> {
+  const optionsJSON = await raw<AuthOptions>('POST', optionsPath, {});
+  const response = await startAuthentication({ optionsJSON });
+  return raw<T>('POST', confirmPath, { response });
+}
+
 export async function api<T = Record<string, unknown>>(
   method: Method,
   path: string,
@@ -127,6 +137,9 @@ const MESSAGES: Record<string, string> = {
   passkey_exists: 'This passkey is already registered.',
   too_many_env_vars: 'Too many environment variables (200 at most).',
   step_up_required: 'Confirm with your passkey to continue.',
+  not_pending: 'This request is no longer pending.',
+  not_your_approval: 'Only the admin who authorized this connector can approve its requests.',
+  client_gone: 'This connector registration no longer exists. Start the connection again from Claude.',
 };
 
 export function errorMessage(e: unknown): string {
