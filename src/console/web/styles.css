@@ -497,6 +497,16 @@ main:focus {
 .form-actions {
   justify-content: flex-end;
 }
+.button-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  justify-content: flex-end;
+  align-items: center;
+}
+.nowrap {
+  white-space: nowrap;
+}
 
 /* ---------- forms ---------- */
 
@@ -873,6 +883,19 @@ meter {
   color: var(--primary);
   border-bottom-color: var(--primary);
   font-weight: 600;
+}
+button.tab {
+  background: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  font: inherit;
+  cursor: pointer;
+}
+button.tab.active {
+  border-bottom-color: var(--primary);
+}
+.tabs-inline {
+  margin-bottom: 0;
 }
 
 /* ---------- logs, json, secrets ---------- */

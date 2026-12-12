@@ -127,7 +127,7 @@ export function ConsentPage() {
               updates) still need your passkey in this console, every time.
             </div>
             <ErrorBox error={failure} />
-            <div class="form-actions">
+            <div class="button-row">
               <button type="button" class="btn btn-primary" disabled={busy} onClick={approve}>
                 {busy && <span class="spinner spinner-small" aria-hidden="true" />}
                 Approve with passkey
@@ -225,7 +225,7 @@ function ApprovalDetail({ id, onChanged }: { id: string; onChanged: () => void }
         </div>
       )}
       {data.can_approve ? (
-        <div class="form-actions">
+        <div class="button-row">
           <ActionButton
             class="btn-primary"
             onClick={async () => {
@@ -258,7 +258,7 @@ function ApprovalDetail({ id, onChanged }: { id: string; onChanged: () => void }
         </div>
       ) : (
         a.status === 'pending' && (
-          <div class="form-actions">
+          <div class="button-row">
             <p class="muted">Only {a.requested_for} can approve this request.</p>
             <ActionButton
               class="btn-danger-ghost"
@@ -292,7 +292,7 @@ export function ApprovalsPage({ id }: { id?: string }) {
         title="Approvals"
         subtitle="Sensitive actions requested by AI connectors. Nothing runs until you approve it with your passkey."
         actions={
-          <div class="tabs" role="tablist">
+          <div class="tabs tabs-inline" role="tablist">
             {(['pending', 'all'] as const).map((f) => (
               <button
                 key={f}
@@ -336,11 +336,11 @@ export function ApprovalsPage({ id }: { id?: string }) {
               <tbody>
                 {data.approvals.map((a) => (
                   <tr key={a.id} class={a.id === id ? 'row-highlight' : ''}>
-                    <td>
+                    <td class="nowrap">
                       <Time at={a.created_at} />
                     </td>
-                    <td class="truncate">{a.summary}</td>
-                    <td class="truncate">{a.client_name}</td>
+                    <td>{a.summary}</td>
+                    <td>{a.client_name}</td>
                     <td>
                       <StatusBadge status={a.status} />
                     </td>
@@ -457,7 +457,7 @@ export function ConnectorsPage() {
               <strong>{confirm.client_name}</strong> loses access immediately; its pending approvals are
               rejected. It can connect again only with a new passkey approval.
             </p>
-            <div class="form-actions">
+            <div class="button-row">
               <ActionButton
                 class="btn-danger"
                 success="Connector revoked."
