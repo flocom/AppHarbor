@@ -105,7 +105,7 @@ export function buildMcpApp(ctx: McpCtx) {
     },
     {
       legacy: 'stateless',
-      responseMode: 'json',
+      responseMode: 'auto',
       maxRequestBodySize: MCP_BODY_LIMIT,
       onerror: (e) => logger.child({ service: 'mcp' }).warn({ err: e.message }, 'mcp protocol error'),
     },

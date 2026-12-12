@@ -599,15 +599,26 @@ export async function approvalResultForGrant(ctx: ServiceCtx, grantId: string, i
   let secret: string | undefined;
   let secretNote: string | undefined;
   if (row.status === 'executed' && row.result_expires_at) {
-    const taken = await ctx.db
-      .updateTable('mcp_approvals')
-      .set({ result_encrypted: null, result_delivered_at: now })
-      .where('id', '=', id)
-      .where('grant_id', '=', grantId)
-      .where('result_encrypted', 'is not', null)
-      .where('result_expires_at', '>', now)
-      .returning(['result_encrypted'])
-      .executeTakeFirst();
+    // Exactly once: lock the row, read the ciphertext, wipe it in the same transaction
+    // (RETURNING would only show the new, wiped value).
+    const taken = await ctx.db.transaction().execute(async (trx) => {
+      const row = await trx
+        .selectFrom('mcp_approvals')
+        .select('result_encrypted')
+        .where('id', '=', id)
+        .where('grant_id', '=', grantId)
+        .where('result_encrypted', 'is not', null)
+        .where('result_expires_at', '>', now)
+        .forUpdate()
+        .executeTakeFirst();
+      if (!row) return undefined;
+      await trx
+        .updateTable('mcp_approvals')
+        .set({ result_encrypted: null, result_delivered_at: now })
+        .where('id', '=', id)
+        .execute();
+      return row;
+    });
     if (taken?.result_encrypted) secret = decrypt(ctx.ring, taken.result_encrypted, resultAad(id));
     else secretNote = row.result_delivered_at ? 'already_delivered' : 'expired';
   }
