@@ -182,7 +182,11 @@ export function mcpConsoleRoutes(ctx: ConsoleCtx) {
   });
 
   // ------------------------------------------------------------------ AI connectors
-  r.get('/mcp/grants', async (c) => c.json({ grants: await listGrants(ctx.db, ctx.now()) }));
+  // The MCP server is served on this console's host, under /mcp (public paths, own OAuth).
+  const connectorUrl = `https://${ctx.env.CONSOLE_HOSTNAME}/mcp`;
+  r.get('/mcp/grants', async (c) =>
+    c.json({ grants: await listGrants(ctx.db, ctx.now()), connector_url: connectorUrl }),
+  );
 
   r.post('/mcp/grants/:id/revoke', stepUp, async (c) => {
     const id = approvalId(c);

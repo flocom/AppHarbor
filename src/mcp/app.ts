@@ -13,14 +13,21 @@ import { oauthRoutes, prmPath } from './oauth/routes.js';
 import { buildMcpServer } from './tools.js';
 
 /**
- * HTTP face of the MCP service (https://MCP_HOSTNAME):
- *   /healthz                         liveness (container healthcheck, any Host)
- *   /.well-known/*, /oauth/*         OAuth authorization server (see oauth/routes.ts)
- *   POST /mcp                        Streamable HTTP MCP endpoint (stateless, JSON responses)
+ * HTTP face of the MCP service, under the /mcp prefix of the console's host (CONSOLE_HOSTNAME, e.g.
+ * https://console.example.com/mcp). The proxy sends it only these exact paths of that host;
+ * everything else, including the console's consent page /oauth/authorize, goes to the console
+ * (docker/caddy/Caddyfile). Those paths are the only public ones of the console host (Cloudflare
+ * Access Bypass application, README):
+ *   /healthz                 liveness (container healthcheck, any Host; never proxied)
+ *   /.well-known/oauth-authorization-server/mcp, /.well-known/oauth-protected-resource/mcp,
+ *   /mcp/oauth/*             OAuth authorization server (see oauth/routes.ts)
+ *   POST /mcp                Streamable HTTP MCP endpoint (stateless, JSON responses)
  *
- * Defences, in order: Host must be MCP_HOSTNAME (DNS rebinding), per-IP rate limit, body size
+ * Defences, in order: Host must be CONSOLE_HOSTNAME (DNS rebinding), per-IP rate limit, body size
  * limits, Origin allow-list on /mcp, bearer token (hashed, bound to this resource, grant and admin
- * still active), per-grant rate limit and concurrency caps, request timeout.
+ * still active), per-grant rate limit and concurrency caps, request timeout. Nothing here reads or
+ * sets a cookie, and nothing here trusts a Cloudflare Access header: sharing the origin with the
+ * console gives no ambient authority either way.
  */
 
 const MCP_BODY_LIMIT = 256 * 1024;
@@ -64,6 +71,10 @@ export function buildMcpApp(ctx: McpCtx) {
     h.set('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
     h.set('X-Frame-Options', 'DENY');
     if (!h.has('Cache-Control')) h.set('Cache-Control', 'no-store');
+    // Same origin as the console: this service never sets a cookie on it and never opens it to
+    // other origins (no CORS), whatever a library would add.
+    h.delete('Set-Cookie');
+    for (const k of [...h.keys()]) if (k.startsWith('access-control-')) h.delete(k);
   });
 
   app.onError((err, c) => {
@@ -74,10 +85,10 @@ export function buildMcpApp(ctx: McpCtx) {
 
   app.get('/healthz', (c) => (isDraining() ? c.json({ ok: false }, 503) : c.json({ ok: true })));
 
-  // DNS rebinding / misrouting guard: only the configured public host is served.
+  // DNS rebinding / misrouting guard: only the console's host is served.
   app.use('*', async (c, next) => {
     const host = (c.req.header('host') ?? '').toLowerCase().replace(/:\d+$/, '');
-    if (host !== env.MCP_HOSTNAME.toLowerCase()) return c.json({ error: 'misdirected_request' }, 421);
+    if (host !== env.host) return c.json({ error: 'misdirected_request' }, 421);
     return next();
   });
 
@@ -91,7 +102,7 @@ export function buildMcpApp(ctx: McpCtx) {
   });
 
   const tooLarge = (c: Context) => c.json({ error: 'payload_too_large' }, 413);
-  app.use('/oauth/*', bodyLimit({ maxSize: OAUTH_BODY_LIMIT, onError: tooLarge }));
+  app.use('/mcp/oauth/*', bodyLimit({ maxSize: OAUTH_BODY_LIMIT, onError: tooLarge }));
   app.use('/mcp', bodyLimit({ maxSize: MCP_BODY_LIMIT, onError: tooLarge }));
 
   app.route('/', oauthRoutes(ctx));
@@ -113,7 +124,7 @@ export function buildMcpApp(ctx: McpCtx) {
     },
   );
 
-  const resourceMetadataUrl = `${env.issuer}${prmPath}`;
+  const resourceMetadataUrl = `${env.consoleOrigin}${prmPath}`;
   const challenge = (c: Context<McpHonoEnv>, error?: string) => {
     const parts = [`resource_metadata="${resourceMetadataUrl}"`, `scope="${SCOPE}"`];
     if (error) parts.unshift(`error="${error}"`);

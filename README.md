@@ -851,21 +851,35 @@ Like the console, the MCP server **never touches Docker or the host**: it reads 
 ### How it works
 
 ```
-claude.ai ──OAuth 2.1 + PKCE──► https://MCP_HOSTNAME      (public, no Cloudflare Access)
-                                   │  /authorize redirects to …
+claude.ai ──OAuth 2.1 + PKCE──► https://CONSOLE_HOSTNAME/mcp/oauth/…   (Access Bypass: public)
+                                   │  /mcp/oauth/authorize redirects to …
                                    ▼
                      https://CONSOLE_HOSTNAME/oauth/authorize   (Access + passkey: consent)
 
-claude.ai ──Bearer token──► https://MCP_HOSTNAME/mcp  ─► tools ─► DB rows / platform_jobs
+claude.ai ──Bearer token──► https://CONSOLE_HOSTNAME/mcp  ─► tools ─► DB rows / platform_jobs
                                    │ sensitive tool
                                    ▼
-                     https://CONSOLE_HOSTNAME/approvals/<id>    (passkey approval, 15 min)
+                     https://CONSOLE_HOSTNAME/approvals/<id>    (Access + passkey approval, 15 min)
 ```
 
-- **OAuth 2.1 authorization server** on `MCP_HOSTNAME`: protected resource metadata (RFC 9728) at `/.well-known/oauth-protected-resource/mcp`, authorization server metadata (RFC 8414), Dynamic Client Registration (RFC 7591) limited to the allow-listed redirect URIs (by default the claude.ai and claude.com callbacks; loopback redirects only outside production), public clients with PKCE `S256` only, the `resource` parameter (RFC 8707) required to be `https://MCP_HOSTNAME/mcp`, the `iss` response parameter (RFC 9207) and token revocation (RFC 7009).
+The MCP server has **no hostname of its own**: it lives on the console's host, under the `/mcp` prefix. The proxy sends exactly these paths of `CONSOLE_HOSTNAME` to `mcp:3200`, and everything else (including the console's own consent page `/oauth/authorize` and its API `/api/*`) to the console:
+
+| Path                                          | What                                                           |
+| --------------------------------------------- | -------------------------------------------------------------- |
+| `/mcp`                                        | MCP endpoint (Streamable HTTP); the **connector URL**          |
+| `/mcp/oauth/register`                         | Dynamic Client Registration (RFC 7591)                         |
+| `/mcp/oauth/authorize`                        | checks the request, then redirects to the console consent page |
+| `/mcp/oauth/token`, `/mcp/oauth/revoke`       | tokens, revocation (RFC 7009)                                  |
+| `/.well-known/oauth-authorization-server/mcp` | authorization server metadata (RFC 8414, path insertion)       |
+| `/.well-known/oauth-protected-resource/mcp`   | protected resource metadata (RFC 9728)                         |
+
+The OAuth issuer and the resource are both `https://CONSOLE_HOSTNAME/mcp` (a path issuer). These are the **only public paths of the console host**: a Cloudflare Access bypass covers them and nothing else (see Setup), and the MCP server authenticates every request itself. The root forms (`/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource`) and the OpenID Connect discovery documents are not served: the MCP specification and the official MCP SDK client look up the path-inserted forms above first (from the `resource_metadata` URL of the `401` challenge, then `/.well-known/oauth-authorization-server/mcp`), which succeed, so they never need the root or OpenID ones.
+
+- **OAuth 2.1 authorization server**: Dynamic Client Registration limited to the allow-listed redirect URIs (by default the claude.ai and claude.com callbacks; loopback redirects only outside production), public clients with PKCE `S256` only, the `resource` parameter (RFC 8707) required to be `https://CONSOLE_HOSTNAME/mcp`, the `iss` response parameter (RFC 9207) and token revocation (RFC 7009).
 - **Consent in the console**: `/authorize` sends your browser to the console, which is behind Cloudflare Access and your passkey session. The consent page shows the client, its redirect host and what it will be able to do; approving needs a **fresh passkey assertion bound to that request**.
 - **Tokens**: authorization codes are single use and live 60 s; access tokens 1 hour; refresh tokens rotate on each use and the connector expires 30 days after consent (absolute). Reusing an old refresh token or an old code revokes the whole connector. Only SHA-256 hashes of codes and tokens are stored.
-- **`/mcp`** (Streamable HTTP, stateless): exact `Host` check, `Origin` allow-list, bearer token bound to the resource, per-connector, per-IP and concurrency limits, no JSON-RPC batches, a 30 s time limit, and an **audit row for every tool call** (actor `mcp:<email>`, tool, arguments with secret values redacted, outcome, duration).
+- **`/mcp`** (Streamable HTTP, stateless): exact `Host` check (`CONSOLE_HOSTNAME`; anything else gets `421`), `Origin` allow-list, bearer token bound to the resource, per-connector, per-IP and concurrency limits, no JSON-RPC batches, a 30 s time limit, and an **audit row for every tool call** (actor `mcp:<email>`, tool, arguments with secret values redacted, outcome, duration).
+- **Shared origin with the console**: the MCP server reads and sets no cookie and ignores Cloudflare Access headers (the proxy strips `Cookie` and `Cf-Access-Jwt-Assertion` towards it and `Set-Cookie` from it), sends no CORS headers and only JSON or plain text with `frame-ancestors 'none'`; a token is the only credential. The console itself is unchanged: every other path still requires the Access JWT **and** the passkey session, so a bypass that was too wide would still not open it. Details in [SECURITY.md](SECURITY.md).
 - **Approvals**: a sensitive tool does not run. It creates an approval (exact parameters, 15 minutes) and returns its console URL. You open it, check the parameters and approve with your passkey (or reject). Only the admin who authorized the connector can approve; any admin can reject. A revealed secret is handed to the connector **once**, within 5 minutes, then wiped; an invitation link is shown only in the console.
 - **Untrusted content**: build logs, runtime logs, commit messages, repository names and other data written by third parties are returned wrapped in an explicit "untrusted data" envelope, and the server instructions tell Claude never to follow instructions found in them.
 
@@ -882,10 +896,15 @@ claude.ai ──Bearer token──► https://MCP_HOSTNAME/mcp  ─► tools ─
 
 ### Setup
 
-1. **DNS / tunnel**: add a public hostname `MCP_HOSTNAME` (default `mcp.<PLATFORM_BASE_DOMAIN>`; `scripts/init-env.sh --domain` sets it) → `http://proxy:8080`, like the console. The proxy routes it to `mcp:3200`. The console and the deployer refuse it as an app hostname (set `MCP_HOSTNAME` in `.env` if you change it).
-2. **Do NOT put it behind Cloudflare Access.** claude.ai calls it from Anthropic's servers and cannot pass Access. The Access application must cover **only `CONSOLE_HOSTNAME`** (check that no wildcard Access application covers `mcp.<domain>`). The MCP server does its own OAuth; the consent and approvals stay behind Access on the console.
-3. Apply: `docker compose up -d` (the `mcp` service is part of the stack and of automatic updates). Check `https://MCP_HOSTNAME/.well-known/oauth-authorization-server`.
-4. **In claude.ai**: Settings → Connectors → **Add custom connector**, URL `https://MCP_HOSTNAME/mcp`; leave the OAuth client ID and secret empty (the connector registers itself). Click **Connect**: the console consent page opens; check the client and approve with your passkey.
+1. **DNS / tunnel**: nothing to add. The MCP server is served on `CONSOLE_HOSTNAME`, which already reaches the proxy (`http://proxy:8080`); the proxy sends the paths above to `mcp:3200`. (`MCP_HOSTNAME`, the dedicated hostname of older versions, is no longer used: a value left in `.env` is ignored; you can delete it and the tunnel/DNS entry that pointed to it.)
+2. **Cloudflare Access**: keep the existing Self-hosted application on `CONSOLE_HOSTNAME` (whole host, your Allow policy) unchanged, and make **only the MCP paths** public. claude.ai calls them from Anthropic's servers and cannot pass Access; the MCP server does its own OAuth, and the consent and approvals stay behind Access on the console. In Zero Trust → Access → Applications, **Add an application → Self-hosted**:
+   - **Destinations**: four public hostnames, all on `CONSOLE_HOSTNAME`, with the paths `mcp`, `mcp/*`, `.well-known/oauth-authorization-server/mcp` and `.well-known/oauth-protected-resource/mcp`, **and nothing else** (no empty path, no `*`, no `.well-known/*`).
+   - **Policies**: a single policy, action **Bypass**, include **Everyone**.
+   - Cloudflare applies the **most specific** path: these paths get the Bypass application, every other path of the host keeps the console application.
+   - Why both `mcp` and `mcp/*`: Cloudflare documents that `alpha/*` does not cover `alpha` itself, and does not document whether a path without a wildcard covers its subpaths, so both are listed. Cloudflare also offers **public path overrides** on the existing console application (Destinations → Public path overrides), which is equivalent: use the exact patterns `/mcp`, `/mcp/*`, `/.well-known/oauth-authorization-server/mcp` and `/.well-known/oauth-protected-resource/mcp` (a pattern has no implicit wildcard).
+   - Check from outside (no Access cookie): `curl -i https://CONSOLE_HOSTNAME/.well-known/oauth-authorization-server/mcp` answers `200` with JSON, `curl -i https://CONSOLE_HOSTNAME/mcp` answers `401` with a `WWW-Authenticate: Bearer resource_metadata=…` header, and `curl -i https://CONSOLE_HOSTNAME/api/apps` still answers with the Cloudflare Access login redirect (`302`). If the last one does not, the bypass is too wide: fix it (the console would still refuse the request without the Access JWT and a passkey session, but Access must stay the first gate).
+3. Apply: `docker compose up -d` (the `mcp` service is part of the stack and of automatic updates).
+4. **In claude.ai**: Settings → Connectors → **Add custom connector**, URL `https://CONSOLE_HOSTNAME/mcp` (the console shows it under **AI connectors**); leave the OAuth client ID and secret empty (the connector registers itself). Click **Connect**: the console consent page opens; check the client and the server, and approve with your passkey.
 5. Use it in a conversation. When Claude asks for an approval, open the link (or **Approvals** in the console, which shows a badge while requests are pending), check the parameters and approve with your passkey, then tell Claude to continue.
 6. **Revoke** at any time in the console, **AI connectors** (passkey step-up): the access token stops working immediately. Disabling an admin also cuts its connectors. Connectors expire on their own after `MCP_GRANT_TTL_DAYS` (30).
 

@@ -22,22 +22,32 @@ const base = {
 };
 
 describe('MCP environment', () => {
-  it('defaults MCP_HOSTNAME to mcp.<PLATFORM_BASE_DOMAIN> and derives issuer/resource', () => {
+  it('serves the MCP server under /mcp of the console host: issuer, resource and Host', () => {
     const env = loadMcpEnv(base);
-    expect(env.MCP_HOSTNAME).toBe('mcp.example.com');
-    expect(env.issuer).toBe('https://mcp.example.com');
-    expect(env.resource).toBe('https://mcp.example.com/mcp');
+    expect(env.host).toBe('console.example.com');
+    expect(env.issuer).toBe('https://console.example.com/mcp');
+    expect(env.resource).toBe('https://console.example.com/mcp');
     expect(env.consoleOrigin).toBe('https://console.example.com');
+    expect(loadMcpEnv({ ...base, CONSOLE_HOSTNAME: 'Console.Example.COM' }).host).toBe('console.example.com');
     expect(env.allowLoopback).toBe(false);
     expect(env.MCP_ALLOWED_REDIRECT_URIS).toContain('https://claude.ai/api/mcp/auth_callback');
   });
 
+  it('ignores a leftover MCP_HOSTNAME (the former dedicated hostname)', () => {
+    for (const v of ['mcp.example.com', 'console.example.com', 'https://not a hostname', '']) {
+      const env = loadMcpEnv({ ...base, MCP_HOSTNAME: v });
+      expect(env.issuer).toBe('https://console.example.com/mcp');
+      expect(env).not.toHaveProperty('MCP_HOSTNAME');
+    }
+  });
+
   it('refuses unsafe configurations', () => {
-    expect(() => loadMcpEnv({ ...base, MCP_HOSTNAME: 'console.example.com' })).toThrow(/differ/);
+    expect(() => loadMcpEnv({ ...base, CONSOLE_HOSTNAME: undefined })).toThrow(/CONSOLE_HOSTNAME/);
+    expect(() => loadMcpEnv({ ...base, CONSOLE_HOSTNAME: 'https://console.example.com' })).toThrow();
+    expect(() => loadMcpEnv({ ...base, CONSOLE_HOSTNAME: 'console.example.com:8443' })).toThrow();
     expect(() => loadMcpEnv({ ...base, MCP_ALLOWED_REDIRECT_URIS: 'http://claude.ai/cb' })).toThrow();
     expect(() => loadMcpEnv({ ...base, MCP_ALLOWED_ORIGINS: 'https://claude.ai/path' })).toThrow();
     expect(() => loadMcpEnv({ ...base, GITHUB_API_BASE: 'https://github.test' })).toThrow();
-    expect(() => loadMcpEnv({ ...base, MCP_HOSTNAME: 'https://mcp.example.com' })).toThrow();
   });
 });
 
@@ -68,8 +78,8 @@ describe('redirect URIs', () => {
   });
 
   it('normalizes resource indicators', () => {
-    expect(normalizeResource('https://MCP.example.com/mcp/')).toBe('https://mcp.example.com/mcp');
-    expect(normalizeResource('https://mcp.example.com/mcp#x')).toBeNull();
+    expect(normalizeResource('https://CONSOLE.example.com/mcp/')).toBe('https://console.example.com/mcp');
+    expect(normalizeResource('https://console.example.com/mcp#x')).toBeNull();
     expect(normalizeResource('not a url')).toBeNull();
   });
 

@@ -12,6 +12,7 @@ import {
   CALLBACK,
   GH_TOKEN,
   MCP_ORIGIN,
+  OAUTH,
   RESOURCE,
   githubFetch,
   setupMcp,
@@ -82,7 +83,7 @@ async function approveInConsole(id: string) {
 }
 
 async function authorizeLocation(params: Record<string, string>, extra: [string, string][] = []) {
-  const u = new URL(`${MCP_ORIGIN}/oauth/authorize`);
+  const u = new URL(`${OAUTH}/authorize`);
   const sp = new URLSearchParams(params);
   for (const [k, v] of extra) sp.append(k, v);
   u.search = sp.toString();
@@ -160,7 +161,7 @@ describe('redirect_uri tricks', () => {
       expect(r.status, v).toBe(400);
     }
     // Several URIs: one bad one refuses the whole registration.
-    const multi = await s.mcp.fetch(`${MCP_ORIGIN}/oauth/register`, {
+    const multi = await s.mcp.fetch(`${OAUTH}/register`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ redirect_uris: [CALLBACK, 'https://evil.example/cb'] }),
@@ -170,7 +171,7 @@ describe('redirect_uri tricks', () => {
 
   it('loopback redirects are refused in production', async () => {
     const prod = s.build({ NODE_ENV: 'production' });
-    const r = await prod.fetch(`${MCP_ORIGIN}/oauth/register`, {
+    const r = await prod.fetch(`${OAUTH}/register`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ redirect_uris: ['http://127.0.0.1:33418/callback'] }),
@@ -243,6 +244,8 @@ describe('redirect_uri tricks', () => {
       'https://evil.example/mcp',
       `${MCP_ORIGIN}/other`,
       'https://console.example.com',
+      'https://console.example.com/mcp/oauth',
+      'https://platform.apps.example.com/mcp',
     ]) {
       const r = await authorizeLocation({
         response_type: 'code',
@@ -284,8 +287,8 @@ describe('codes and tokens', () => {
 
   it('a token is bound to this resource: another MCP server sharing the database refuses it', async () => {
     const { access } = await s.connect();
-    const other = s.build({ MCP_HOSTNAME: 'other-mcp.example.com' });
-    const r = await other.fetch('https://other-mcp.example.com/mcp', {
+    const other = s.build({ CONSOLE_HOSTNAME: 'other-console.example.com' });
+    const r = await other.fetch('https://other-console.example.com/mcp', {
       method: 'POST',
       headers: {
         authorization: `Bearer ${access}`,
@@ -302,7 +305,7 @@ describe('codes and tokens', () => {
     const victim = await s.connect();
     const attacker = await s.registerClient();
     for (const token of [victim.refresh, victim.access]) {
-      const r = await s.mcp.fetch(`${MCP_ORIGIN}/oauth/revoke`, {
+      const r = await s.mcp.fetch(`${OAUTH}/revoke`, {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ token, client_id: attacker.json.client_id! }).toString(),
@@ -352,7 +355,7 @@ describe('consent page', () => {
   });
 
   it('DCR metadata cannot inject markup or bidi tricks into the consent page', async () => {
-    const r = await s.mcp.fetch(`${MCP_ORIGIN}/oauth/register`, {
+    const r = await s.mcp.fetch(`${OAUTH}/register`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
@@ -619,14 +622,91 @@ describe('MCP endpoint', () => {
     expect(row).toBeUndefined();
   });
 
-  it('an app cannot take the MCP hostname (custom MCP_HOSTNAME under the apps domain)', async () => {
+  it('an app cannot take the host that serves the MCP server (the console host) nor the app-host', async () => {
+    // Apps directly under the console's domain: an app "console" would get console.example.com.
+    const flat = { ...s.console.ctx, env: { ...s.console.ctx.env, PLATFORM_BASE_DOMAIN: 'example.com' } };
+    await expect(
+      createApp(flat, actor, { name: 'x', slug: 'console', repo_full_name: 'octo/x' }),
+    ).rejects.toMatchObject({ status: 409 });
+    // PUBLIC_URL is https://platform.apps.example.com: an app "platform" would get that host.
+    await expect(
+      createApp(s.console.ctx, actor, { name: 'x', slug: 'platform', repo_full_name: 'octo/x' }),
+    ).rejects.toMatchObject({ status: 409 });
+    // A leftover MCP_HOSTNAME is not a platform host any more: its slug is a normal one.
     const ctx = {
       ...s.console.ctx,
       env: { ...s.console.ctx.env, MCP_HOSTNAME: 'claude-mcp.apps.example.com' },
     };
-    await expect(
-      createApp(ctx, actor, { name: 'x', slug: 'claude-mcp', repo_full_name: 'octo/x' }),
-    ).rejects.toMatchObject({ status: 409 });
+    const created = await createApp(ctx, actor, {
+      name: 'x',
+      slug: 'claude-mcp',
+      repo_full_name: 'octo/x',
+    });
+    expect(created.hostname).toBe('claude-mcp.apps.example.com');
+  });
+
+  it('a too-wide Access bypass would not open the console: every console route still needs the Access JWT', async () => {
+    const { access } = await s.connect();
+    const session = s.owner.cookie;
+    expect(session).toMatch(/^__Host-console_session=/);
+    const paths = [
+      '/api/apps',
+      '/api/me',
+      '/api/mcp/grants',
+      '/api/approvals',
+      '/api/oauth/requests/x',
+      '/api/settings/github',
+      '/oauth/authorize?request=x',
+      '/connectors',
+      '/',
+      // Paths the proxy sends to the MCP server: if one ever reached the console, still refused.
+      '/mcp',
+      '/mcp/oauth/authorize',
+      '/.well-known/oauth-authorization-server/mcp',
+    ];
+    for (const path of paths) {
+      for (const headers of [
+        {},
+        // A valid passkey session cookie alone (stolen, or replayed through a bypassed path).
+        { cookie: session },
+        // A valid MCP bearer token.
+        { authorization: `Bearer ${access}` },
+        // A forged Access JWT.
+        { cookie: session, 'cf-access-jwt-assertion': 'eyJhbGciOiJub25lIn0.e30.' },
+      ] as Record<string, string>[]) {
+        const r = await s.console.app.request(path, {
+          headers: { host: 'console.example.com', 'cf-connecting-ip': '203.0.113.50', ...headers },
+        });
+        expect({ path, headers: Object.keys(headers), status: r.status }).toEqual({
+          path,
+          headers: Object.keys(headers),
+          status: 401,
+        });
+      }
+    }
+    for (const method of ['POST', 'PUT', 'DELETE']) {
+      const r = await s.console.app.request('/api/apps', {
+        method,
+        headers: {
+          cookie: session,
+          'content-type': 'application/json',
+          origin: 'https://console.example.com',
+        },
+        body: '{}',
+      });
+      expect({ method, status: r.status }).toEqual({ method, status: 401 });
+    }
+    // And the Access JWT alone (no passkey session) does not reach the API either.
+    const jwtOnly = await s.console.app.request('/api/apps', {
+      headers: {
+        'cf-access-jwt-assertion': await s.console.accessJwt(ADMIN),
+        origin: 'https://console.example.com',
+        'sec-fetch-site': 'same-origin',
+        'x-requested-with': 'XMLHttpRequest',
+      },
+    });
+    expect(jwtOnly.status).toBe(401);
+    expect(await jwtOnly.json()).toMatchObject({ error: 'login_required' });
   });
 
   it('audits tool calls of the connector with the admin and the client', async () => {

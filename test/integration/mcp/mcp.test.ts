@@ -7,7 +7,20 @@ import { envAad } from '../../../src/console/services/apps.js';
 import { hashToken } from '../../../src/console/lib/session.js';
 import { hashSecret } from '../../../src/mcp/oauth/grants.js';
 import { APPROVAL_TOOLS } from '../../../src/mcp/tools.js';
-import { ADMIN, CALLBACK, MCP_ORIGIN, RESOURCE, GH_TOKEN, setupMcp } from './setup.js';
+import {
+  ADMIN,
+  ASM_URL,
+  CALLBACK,
+  GH_TOKEN,
+  ISSUER,
+  MCP_HOST,
+  MCP_ORIGIN,
+  OAUTH,
+  PRM_URL,
+  PUBLIC_URL,
+  RESOURCE,
+  setupMcp,
+} from './setup.js';
 
 const SECRET_VALUE = 'sk_live_mcp_supersecret_0123456789';
 
@@ -96,19 +109,38 @@ afterAll(async () => {
 
 describe('discovery and transport security', () => {
   it('serves RFC 9728 and RFC 8414 metadata', async () => {
-    const prm = await (await s.mcp.fetch(`${MCP_ORIGIN}/.well-known/oauth-protected-resource/mcp`)).json();
-    expect(prm).toMatchObject({ resource: RESOURCE, authorization_servers: [MCP_ORIGIN] });
-    const as = await (await s.mcp.fetch(`${MCP_ORIGIN}/.well-known/oauth-authorization-server`)).json();
+    const prm = await (await s.mcp.fetch(PRM_URL)).json();
+    expect(prm).toMatchObject({
+      resource: `${MCP_ORIGIN}/mcp`,
+      authorization_servers: [`${MCP_ORIGIN}/mcp`],
+    });
+    const as = await (await s.mcp.fetch(`${ASM_URL}`)).json();
     expect(as).toMatchObject({
-      issuer: MCP_ORIGIN,
-      authorization_endpoint: `${MCP_ORIGIN}/oauth/authorize`,
-      token_endpoint: `${MCP_ORIGIN}/oauth/token`,
-      registration_endpoint: `${MCP_ORIGIN}/oauth/register`,
+      issuer: `${MCP_ORIGIN}/mcp`,
+      authorization_endpoint: `${MCP_ORIGIN}/mcp/oauth/authorize`,
+      token_endpoint: `${MCP_ORIGIN}/mcp/oauth/token`,
+      registration_endpoint: `${MCP_ORIGIN}/mcp/oauth/register`,
+      revocation_endpoint: `${MCP_ORIGIN}/mcp/oauth/revoke`,
       code_challenge_methods_supported: ['S256'],
       token_endpoint_auth_methods_supported: ['none'],
       authorization_response_iss_parameter_supported: true,
     });
     expect(as).not.toHaveProperty('client_id_metadata_document_supported');
+    // Only the path-inserted forms exist: the root ones (and the former /oauth/* endpoints) would be
+    // console paths behind Cloudflare Access, and this server is no OpenID provider.
+    for (const path of [
+      '/.well-known/oauth-authorization-server',
+      '/.well-known/oauth-protected-resource',
+      '/.well-known/openid-configuration',
+      '/.well-known/openid-configuration/mcp',
+      '/mcp/.well-known/openid-configuration',
+      '/oauth/authorize',
+      '/oauth/register',
+    ])
+      expect({ path, status: (await s.mcp.fetch(`${MCP_ORIGIN}${path}`)).status }).toEqual({
+        path,
+        status: 404,
+      });
   });
 
   it('answers 401 with a resource_metadata challenge without (or with a bad) token', async () => {
@@ -135,8 +167,93 @@ describe('discovery and transport security', () => {
     expect(evil.json.error).toBe('origin_not_allowed');
   });
 
+  it("answers 421 on every path for any Host but CONSOLE_HOSTNAME (PUBLIC_URL's, the former mcp.<domain>)", async () => {
+    const { access } = await s.connect();
+    const paths = [
+      '/mcp',
+      '/.well-known/oauth-protected-resource/mcp',
+      '/.well-known/oauth-authorization-server/mcp',
+      '/mcp/oauth/authorize?client_id=x',
+      '/mcp/oauth/register',
+      '/mcp/oauth/token',
+      '/mcp/oauth/revoke',
+    ];
+    const hub = new URL(PUBLIC_URL).hostname;
+    for (const host of [
+      hub,
+      'mcp.apps.example.com',
+      'apps.example.com',
+      'console.example.com.evil',
+      'evil.example',
+    ]) {
+      for (const path of paths) {
+        const r = await s.mcp.app.fetch(
+          new Request(`https://${host}${path}`, {
+            headers: { host, authorization: `Bearer ${access}`, 'cf-connecting-ip': '198.51.100.9' },
+          }),
+        );
+        expect({ host, path, status: r.status }).toEqual({ host, path, status: 421 });
+      }
+    }
+    // The right Host, with a port (as some proxies send it), is served.
+    const ok = await s.mcp.app.fetch(
+      new Request(`${ASM_URL}`, {
+        headers: { host: `${MCP_HOST}:443`, 'cf-connecting-ip': '198.51.100.9' },
+      }),
+    );
+    expect(ok.status).toBe(200);
+  });
+
+  it('shares the origin with the console safely: no cookie, no Access header, no CORS, nothing framable', async () => {
+    const { access } = await s.connect();
+    // The console's own credentials (passkey session cookie, Access JWT) are no credential here.
+    expect((await s.owner.get('/api/me')).status).toBe(200);
+    expect(s.owner.cookie).toMatch(/^__Host-console_session=/);
+    const jwt = await s.console.accessJwt(ADMIN);
+    const consoleCreds = await rpc(
+      null,
+      { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+      { cookie: s.owner.cookie, 'cf-access-jwt-assertion': jwt },
+    );
+    expect(consoleCreds.status).toBe(401);
+    // Same-origin browser code (a console page) is not an allowed client origin either.
+    const sameOrigin = await rpc(
+      access,
+      { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+      { origin: MCP_ORIGIN },
+    );
+    expect(sameOrigin.status).toBe(403);
+    const preflight = await s.mcp.fetch(`${MCP_ORIGIN}/mcp`, {
+      method: 'OPTIONS',
+      headers: { origin: 'https://claude.ai', 'access-control-request-method': 'POST' },
+    });
+    const ok = await rpc(
+      access,
+      { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+      { origin: 'https://claude.ai' },
+    );
+    expect(ok.status).toBe(200);
+    const meta = await s.mcp.fetch(`${ASM_URL}`, {
+      headers: { origin: 'https://evil.example' },
+    });
+    for (const r of [preflight, meta]) {
+      expect(r.headers.get('set-cookie')).toBeNull();
+      expect([...r.headers.keys()].filter((k) => k.startsWith('access-control-'))).toEqual([]);
+      expect(r.headers.get('x-frame-options')).toBe('DENY');
+      expect(r.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+      expect(r.headers.get('cross-origin-resource-policy')).toBe('same-origin');
+    }
+    expect(ok.headers.get('set-cookie')).toBeNull();
+    expect([...ok.headers.keys()].filter((k) => k.startsWith('access-control-'))).toEqual([]);
+    // The authorization endpoint's refusals are plain text, never HTML, on the console's origin.
+    const refused = await s.mcp.fetch(`${OAUTH}/authorize?client_id=%3Cscript%3E`);
+    expect(refused.status).toBe(400);
+    expect(refused.headers.get('content-type')).toMatch(/^text\/plain/);
+    expect(await refused.text()).not.toContain('<');
+  });
+
   it('sets strict security headers', async () => {
-    const r = await s.mcp.fetch(`${MCP_ORIGIN}/.well-known/oauth-authorization-server`);
+    const r = await s.mcp.fetch(`${ASM_URL}`);
     expect(r.headers.get('content-security-policy')).toContain("default-src 'none'");
     expect(r.headers.get('x-content-type-options')).toBe('nosniff');
     expect(r.headers.get('strict-transport-security')).toContain('max-age=');
@@ -157,7 +274,7 @@ describe('dynamic client registration', () => {
   it('allows loopback redirects outside production only', async () => {
     expect((await s.registerClient('http://127.0.0.1:33418/callback')).status).toBe(201);
     const prod = s.build({ NODE_ENV: 'production' });
-    const r = await prod.fetch(`${MCP_ORIGIN}/oauth/register`, {
+    const r = await prod.fetch(`${OAUTH}/register`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ redirect_uris: ['http://127.0.0.1:33418/callback'] }),
@@ -168,7 +285,7 @@ describe('dynamic client registration', () => {
 
   it('never redirects to an unregistered URI (no open redirect)', async () => {
     const reg = await s.registerClient();
-    const u = `${MCP_ORIGIN}/oauth/authorize?response_type=code&client_id=${reg.json.client_id}&redirect_uri=${encodeURIComponent('https://evil.example/cb')}&code_challenge=${'a'.repeat(43)}&code_challenge_method=S256`;
+    const u = `${OAUTH}/authorize?response_type=code&client_id=${reg.json.client_id}&redirect_uri=${encodeURIComponent('https://evil.example/cb')}&code_challenge=${'a'.repeat(43)}&code_challenge_method=S256`;
     const r = await s.mcp.fetch(u);
     expect(r.status).toBe(400);
     expect(r.headers.get('location')).toBeNull();
@@ -178,7 +295,7 @@ describe('dynamic client registration', () => {
 describe('authorization code + PKCE through the console consent (passkey)', () => {
   it('shows the client and its redirect host on the consent page and requires a passkey', async () => {
     const reg = await s.registerClient();
-    const u = new URL(`${MCP_ORIGIN}/oauth/authorize`);
+    const u = new URL(`${OAUTH}/authorize`);
     u.search = new URLSearchParams({
       response_type: 'code',
       client_id: reg.json.client_id!,
@@ -209,7 +326,7 @@ describe('authorization code + PKCE through the console consent (passkey)', () =
     const back = new URL(deny.json.redirect_to as string);
     expect(back.searchParams.get('error')).toBe('access_denied');
     expect(back.searchParams.get('state')).toBe('xyz');
-    expect(back.searchParams.get('iss')).toBe(MCP_ORIGIN);
+    expect(back.searchParams.get('iss')).toBe(ISSUER);
   });
 
   it('issues tokens for the right verifier, once', async () => {
@@ -217,7 +334,7 @@ describe('authorization code + PKCE through the console consent (passkey)', () =
     const a = await s.authorize(reg.json.client_id!);
     expect(a.redirect.origin + a.redirect.pathname).toBe(CALLBACK);
     expect(a.redirect.searchParams.get('state')).toBe(a.state);
-    expect(a.redirect.searchParams.get('iss')).toBe(MCP_ORIGIN);
+    expect(a.redirect.searchParams.get('iss')).toBe(ISSUER);
     const base = { grant_type: 'authorization_code', code: a.code, client_id: reg.json.client_id! };
     const ok = await s.token({
       ...base,
@@ -272,7 +389,7 @@ describe('authorization code + PKCE through the console consent (passkey)', () =
     });
     expect(r.json.error).toBe('invalid_target');
     // At authorize time, a foreign resource goes back to the client as invalid_target.
-    const u = new URL(`${MCP_ORIGIN}/oauth/authorize`);
+    const u = new URL(`${OAUTH}/authorize`);
     u.search = new URLSearchParams({
       response_type: 'code',
       client_id: cid,
@@ -301,7 +418,7 @@ describe('authorization code + PKCE through the console consent (passkey)', () =
       code_verifier: a.verifier,
     });
     expect(r.json.error).toBe('invalid_grant');
-    const json = await s.mcp.fetch(`${MCP_ORIGIN}/oauth/token`, {
+    const json = await s.mcp.fetch(`${OAUTH}/token`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: '{}',
@@ -358,7 +475,7 @@ describe('tokens: expiry, refresh rotation, revocation, disabled admin', () => {
 
   it('revokes a grant through RFC 7009', async () => {
     const t = await s.connect();
-    const r = await s.mcp.fetch(`${MCP_ORIGIN}/oauth/revoke`, {
+    const r = await s.mcp.fetch(`${OAUTH}/revoke`, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ token: t.refresh, client_id: t.clientId }).toString(),
@@ -388,6 +505,8 @@ describe('tokens: expiry, refresh rotation, revocation, disabled admin', () => {
   it('lists connectors in the console and revokes one with step-up', async () => {
     const t = await s.connect();
     const list = await s.owner.get('/api/mcp/grants');
+    // The AI connectors page shows the connector URL: https://CONSOLE_HOSTNAME/mcp.
+    expect(list.json.connector_url).toBe(RESOURCE);
     const g = (list.json.grants as { id: string; client_id: string; active: boolean }[]).find(
       (x) => x.client_id === t.clientId,
     )!;
@@ -404,19 +523,26 @@ describe('tokens: expiry, refresh rotation, revocation, disabled admin', () => {
 describe('official SDK client', () => {
   it('runs the whole OAuth flow (discovery, DCR, PKCE, consent) then lists and calls tools', async () => {
     const provider = s.sdkProvider();
+    // Every URL the SDK fetches must be one of the public MCP paths (the Access bypass).
+    const seen: string[] = [];
+    const recording = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = new URL(input instanceof Request ? input.url : String(input));
+      seen.push(`${u.origin}${u.pathname}`);
+      return s.mcp.fetch(input, init);
+    }) as typeof fetch;
     let transport = new StreamableHTTPClientTransport(new URL(RESOURCE), {
-      fetch: s.mcp.fetch,
+      fetch: recording,
       authProvider: provider,
     });
     let client = new Client({ name: 'vitest-sdk', version: '1.0.0' });
     await expect(client.connect(transport)).rejects.toBeInstanceOf(UnauthorizedError);
     const authUrl = provider.lastAuthUrl()!;
-    expect(authUrl.origin).toBe(MCP_ORIGIN);
+    expect(`${authUrl.origin}${authUrl.pathname}`).toBe(`${OAUTH}/authorize`);
     expect(authUrl.searchParams.get('resource')).toBe(RESOURCE);
     const c = await s.consent(authUrl.toString());
     await transport.finishAuth(c.redirect.searchParams);
     transport = new StreamableHTTPClientTransport(new URL(RESOURCE), {
-      fetch: s.mcp.fetch,
+      fetch: recording,
       authProvider: provider,
     });
     client = new Client({ name: 'vitest-sdk', version: '1.0.0' });
@@ -431,6 +557,10 @@ describe('official SDK client', () => {
     expect(r.isError).toBeFalsy();
     expect(JSON.stringify(r.structuredContent)).toContain('shop');
     await client.close();
+    // Discovery went straight to the path-inserted documents (no root or OpenID fallback).
+    expect([...new Set(seen)].sort()).toEqual(
+      [ASM_URL, PRM_URL, RESOURCE, `${OAUTH}/register`, `${OAUTH}/token`].sort(),
+    );
   });
 });
 
@@ -644,7 +774,7 @@ describe('rate limits', () => {
   it('limits OAuth endpoints per IP', async () => {
     const limited = s.build({ MCP_OAUTH_RATE_LIMIT_PER_MINUTE: '2' });
     const reg = () =>
-      limited.fetch(`${MCP_ORIGIN}/oauth/register`, {
+      limited.fetch(`${OAUTH}/register`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'cf-connecting-ip': '192.0.2.44' },
         body: JSON.stringify({ redirect_uris: [CALLBACK] }),

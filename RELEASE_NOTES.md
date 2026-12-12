@@ -1,3 +1,9 @@
+## Unreleased: the MCP server moves under /mcp of the console host
+
+- **No dedicated MCP hostname any more.** The remote MCP server (claude.ai custom connector) is served at `https://CONSOLE_HOSTNAME/mcp`: the proxy sends exactly `/mcp`, `/mcp/*`, `/.well-known/oauth-authorization-server/mcp` and `/.well-known/oauth-protected-resource/mcp` of the console host to `mcp:3200`; everything else stays on the console. OAuth endpoints moved to `/mcp/oauth/*`; issuer and resource are `https://CONSOLE_HOSTNAME/mcp`. `MCP_HOSTNAME` is no longer read (a leftover value is ignored).
+- **Action needed:** in Cloudflare Access, make those four paths (and only those) public with a second Self-hosted application with a Bypass policy, or with public path overrides (README "Control from claude.ai"), then reconnect the connector in claude.ai with the URL shown under **AI connectors**. Existing connectors are bound to the old resource and stop working. The tunnel/DNS entry for the old `mcp.<domain>` can be removed.
+- **Security:** the console is unchanged behind the bypass (Access JWT + passkey session on every other path, tested); the proxy strips cookies and the Access JWT towards the MCP service and `Set-Cookie` from it. See SECURITY.md.
+
 ## Unreleased: CI, image and supply-chain hardening
 
 - **The weekly dependency update now runs.** The workflow had no `schedule` trigger, so the Monday job never started. It runs every Monday at 03:23 UTC, only takes npm releases published at least 7 days earlier, commits `package.json` / `package-lock.json` only when the tests pass, and rebuilds the image (fresh `node:22-bookworm-slim` patches) even when no dependency changed.

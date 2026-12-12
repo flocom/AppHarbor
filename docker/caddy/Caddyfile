@@ -4,7 +4,9 @@
 #
 #   cloudflared ──► proxy:8080 ──┬─► app-host-blue:3000 / app-host-green:3000   (Host = PUBLIC_URL's host)
 #                                ├─► console:3100                               (Host = CONSOLE_HOSTNAME)
-#                                ├─► mcp:3200                                   (Host = MCP_HOSTNAME)
+#                                │     └─► mcp:3200   same Host, MCP paths only (/mcp, /mcp/*,
+#                                │                    /.well-known/oauth-authorization-server/mcp,
+#                                │                    /.well-known/oauth-protected-resource/mcp)
 #                                ├─► appharbor-app-<slug>-<color>:<port>        (Host = <slug>.<PLATFORM_BASE_DOMAIN>)
 #                                └─► 404                                        (any other Host)
 #
@@ -95,42 +97,67 @@
 
 import /etc/caddy-apps/*.caddy
 
-# Admin console (served by the console service when it exists; graceful 502 otherwise).
+# Admin console (served by the console service when it exists; graceful 502 otherwise), and the
+# remote MCP server under /mcp on the same host.
 http://{$CONSOLE_HOSTNAME:console.invalid}:8080 {
 	import appharbor_no_apps
-	request_body {
-		max_size 2MB
-	}
-	reverse_proxy console:3100 {
-		lb_try_duration 2s
-		header_up -X-Drain-Probe
-		transport http {
-			dial_timeout 2s
-		}
-	}
-	handle_errors {
-		respond "The console is not available right now." 502
-	}
-}
 
-# Remote MCP server + its OAuth endpoints (claude.ai custom connector). NOT behind Cloudflare
-# Access: claude.ai's servers must reach it; every request is authenticated by the MCP service
-# itself (OAuth 2.1 bearer tokens approved with a passkey in the console). Small bodies only.
-http://{$MCP_HOSTNAME:mcp.invalid}:8080 {
-	import appharbor_no_apps
-	request_body {
-		max_size 1MB
+	# Remote MCP server + its OAuth endpoints (claude.ai custom connector): these exact paths only,
+	# nothing broader. They are the only console-host paths outside Cloudflare Access (a separate
+	# Access application with a Bypass policy, README "Control from claude.ai"): claude.ai's
+	# servers must reach them. Every request is authenticated by the MCP service itself (OAuth 2.1
+	# bearer tokens approved with a passkey in the console), which also refuses any Host but
+	# CONSOLE_HOSTNAME (421). The console's own consent page (/oauth/authorize) and API (/api/*)
+	# stay on the console, behind Access. The MCP service serves no openid-configuration.
+	@mcp path /mcp /mcp/* /.well-known/oauth-authorization-server/mcp /.well-known/oauth-protected-resource/mcp
+	handle @mcp {
+		request_body {
+			max_size 1MB
+		}
+		reverse_proxy mcp:3200 {
+			lb_try_duration 2s
+			header_up -X-Drain-Probe
+			# The MCP service uses no cookie: the console's session cookie and Cloudflare Access's
+			# CF_Authorization never reach it, and it can never set one on the console origin.
+			header_up -Cookie
+			header_up -Cf-Access-Jwt-Assertion
+			header_down -Set-Cookie
+			transport http {
+				dial_timeout 2s
+				response_header_timeout 60s
+			}
+		}
 	}
-	reverse_proxy mcp:3200 {
-		lb_try_duration 2s
-		header_up -X-Drain-Probe
-		transport http {
-			dial_timeout 2s
-			response_header_timeout 60s
+
+	# Everything else on this host: the console (Cloudflare Access JWT + passkey session).
+	handle {
+		request_body {
+			max_size 2MB
+		}
+		reverse_proxy console:3100 {
+			lb_try_duration 2s
+			header_up -X-Drain-Probe
+			transport http {
+				dial_timeout 2s
+			}
+		}
+	}
+
+	# The MCP server or the console is down (or a dial failed): a plain message instead of an
+	# empty 502. Other errors of the MCP paths (e.g. 413 above the body limit) keep their status;
+	# those of the console keep the former behaviour (the console message).
+	handle_errors 502 503 504 {
+		@mcp_down path /mcp /mcp/* /.well-known/oauth-authorization-server/mcp /.well-known/oauth-protected-resource/mcp
+		handle @mcp_down {
+			respond "The MCP server is not available right now." 502
+		}
+		handle {
+			respond "The console is not available right now." 502
 		}
 	}
 	handle_errors {
-		respond "The MCP server is not available right now." 502
+		@console_err not path /mcp /mcp/* /.well-known/oauth-authorization-server/mcp /.well-known/oauth-protected-resource/mcp
+		respond @console_err "The console is not available right now." 502
 	}
 }
 

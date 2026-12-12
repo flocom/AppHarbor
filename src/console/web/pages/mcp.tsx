@@ -104,6 +104,8 @@ export function ConsentPage() {
             <dl class="kv kv-compact">
               <dt>Returns to</dt>
               <dd class="mono">{data.redirect_host}</dd>
+              <dt>Server</dt>
+              <dd class="mono">{data.resource}</dd>
               <dt>Access</dt>
               <dd>Read everything; act on apps and the platform</dd>
               <dt>Valid for</dt>
@@ -381,7 +383,10 @@ interface GrantRow {
 }
 
 export function ConnectorsPage() {
-  const { data, error, loading, reload } = useData(() => get<{ grants: GrantRow[] }>('/mcp/grants'), []);
+  const { data, error, loading, reload } = useData(
+    () => get<{ grants: GrantRow[]; connector_url: string }>('/mcp/grants'),
+    [],
+  );
   const [confirm, setConfirm] = useState<GrantRow | null>(null);
   return (
     <>
@@ -389,14 +394,19 @@ export function ConnectorsPage() {
         title="AI connectors"
         subtitle="AI assistants (claude.ai) you authorized to control this platform through the MCP server."
       />
+      {data && (
+        <Card title="Connector URL">
+          <p>
+            In claude.ai: Settings, Connectors, Add custom connector, with the URL{' '}
+            <code>{data.connector_url}</code> (leave the OAuth client ID and secret empty).
+          </p>
+        </Card>
+      )}
       <Card title="Authorizations">
         {loading && !data && <Loading />}
         <ErrorBox error={error} />
         {data && !data.grants.length && (
-          <Empty>
-            No connector yet. In claude.ai, add a custom connector with the URL of the MCP server (see the
-            README).
-          </Empty>
+          <Empty>No connector yet. In claude.ai, add a custom connector with the URL above.</Empty>
         )}
         {data && data.grants.length > 0 && (
           <div class="table-wrap">

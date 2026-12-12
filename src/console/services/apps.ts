@@ -143,9 +143,9 @@ export async function listApps(ctx: ServiceCtx) {
 export async function createApp(ctx: ServiceCtx, who: Actor, input: CreateAppInput) {
   const hostname = appHostname(input.slug, ctx.env.PLATFORM_BASE_DOMAIN);
   const appHostHost = ctx.env.PUBLIC_URL ? new URL(ctx.env.PUBLIC_URL).hostname.toLowerCase() : null;
-  // Platform hostnames (console, app-host, MCP server) can never be claimed by an app: the proxy
-  // would route the platform's traffic (OAuth codes, bearer tokens) to the app.
-  const platformHosts = [ctx.env.CONSOLE_HOSTNAME, appHostHost, ctx.env.MCP_HOSTNAME?.toLowerCase()];
+  // Platform hostnames (console + MCP server under /mcp, app-host) can never be claimed by an app:
+  // the proxy would route the platform's traffic (OAuth codes, bearer tokens) to the app.
+  const platformHosts = [ctx.env.CONSOLE_HOSTNAME, appHostHost];
   if (platformHosts.includes(hostname)) fail(409, 'slug_taken');
   let id: string;
   try {

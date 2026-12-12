@@ -17,14 +17,19 @@ import {
 } from './grants.js';
 
 /**
- * OAuth 2.1 authorization server endpoints of the MCP service (all on https://MCP_HOSTNAME):
- *   /.well-known/oauth-protected-resource[/mcp]  RFC 9728 protected resource metadata
- *   /.well-known/oauth-authorization-server      RFC 8414 authorization server metadata
- *   POST /oauth/register                         RFC 7591 dynamic client registration (public clients)
- *   GET  /oauth/authorize                        validates, then hands over to the console consent page
- *   POST /oauth/token                            authorization_code (PKCE S256) and refresh_token
- *   POST /oauth/revoke                           RFC 7009
- * The consent itself happens in the console (Cloudflare Access + passkey), never here.
+ * OAuth 2.1 authorization server endpoints of the MCP service, all under the /mcp prefix of the
+ * console's host (issuer https://CONSOLE_HOSTNAME/mcp, an RFC 8414 path issuer):
+ *   /.well-known/oauth-protected-resource/mcp    RFC 9728 protected resource metadata
+ *   /.well-known/oauth-authorization-server/mcp  RFC 8414 authorization server metadata (path insertion)
+ *   POST /mcp/oauth/register                     RFC 7591 dynamic client registration (public clients)
+ *   GET  /mcp/oauth/authorize                    validates, then hands over to the console consent page
+ *   POST /mcp/oauth/token                        authorization_code (PKCE S256) and refresh_token
+ *   POST /mcp/oauth/revoke                       RFC 7009
+ * The root forms (/.well-known/oauth-*) and the OpenID Connect discovery documents are not served:
+ * the root ones would be console paths (behind Cloudflare Access), and clients (the MCP spec, the
+ * official SDK) try the path-inserted RFC 8414 / RFC 9728 forms first, which succeed.
+ * The consent itself happens in the console (/oauth/authorize, behind Cloudflare Access + passkey),
+ * never here.
  */
 
 export function tokenSettings(ctx: McpCtx): TokenSettings {
@@ -35,6 +40,7 @@ export function tokenSettings(ctx: McpCtx): TokenSettings {
 }
 
 export const prmPath = '/.well-known/oauth-protected-resource/mcp';
+export const asmPath = '/.well-known/oauth-authorization-server/mcp';
 
 export function protectedResourceMetadata(ctx: McpCtx) {
   return {
@@ -140,13 +146,10 @@ export function oauthRoutes(ctx: McpCtx) {
   const prm = (c: Context<McpHonoEnv>) =>
     c.json(protectedResourceMetadata(ctx), 200, { 'cache-control': 'max-age=300' });
   r.get(prmPath, prm);
-  r.get('/.well-known/oauth-protected-resource', prm);
-  r.get('/.well-known/oauth-authorization-server', (c) =>
-    c.json(authorizationServerMetadata(ctx), 200, { 'cache-control': 'max-age=300' }),
-  );
+  r.get(asmPath, (c) => c.json(authorizationServerMetadata(ctx), 200, { 'cache-control': 'max-age=300' }));
 
   // ---- RFC 7591 dynamic client registration ----
-  r.post('/oauth/register', async (c) => {
+  r.post('/mcp/oauth/register', async (c) => {
     const limited = await rateLimited(ctx, c, 'register');
     if (limited) return limited;
     let body: Record<string, unknown>;
@@ -257,7 +260,7 @@ export function oauthRoutes(ctx: McpCtx) {
   });
 
   // ---- authorization endpoint: validate, then hand over to the console consent page ----
-  r.get('/oauth/authorize', async (c) => {
+  r.get('/mcp/oauth/authorize', async (c) => {
     const limited = await rateLimited(ctx, c, 'authorize');
     if (limited) return limited;
     const q = c.req.query();
@@ -322,7 +325,7 @@ export function oauthRoutes(ctx: McpCtx) {
   });
 
   // ---- token endpoint ----
-  r.post('/oauth/token', async (c) => {
+  r.post('/mcp/oauth/token', async (c) => {
     const limited = await rateLimited(ctx, c, 'token');
     if (limited) return limited;
     const type = (c.req.header('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
@@ -392,7 +395,7 @@ export function oauthRoutes(ctx: McpCtx) {
   });
 
   // ---- RFC 7009 revocation (always 200, whatever the token) ----
-  r.post('/oauth/revoke', async (c) => {
+  r.post('/mcp/oauth/revoke', async (c) => {
     const limited = await rateLimited(ctx, c, 'token');
     if (limited) return limited;
     let form: Record<string, unknown>;

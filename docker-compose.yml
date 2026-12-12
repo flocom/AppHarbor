@@ -17,7 +17,7 @@
 #   Cloudflare ─► cloudflared-1/2 ─► proxy (Caddy ×2: proxy, proxy-2; DNS name `proxy`) [edge]
 #                                      ├─► app-host-blue/green  (Host = PUBLIC_URL)
 #                                      ├─► console:3100         (Host = CONSOLE_HOSTNAME)
-#                                      ├─► mcp:3200             (Host = MCP_HOSTNAME)
+#                                      │     └─► mcp:3200       (same Host; /mcp, /mcp/*, /.well-known/oauth-*/mcp)
 #                                      └─► appharbor-app-<slug>-<color> (Host = <slug>.<PLATFORM_BASE_DOMAIN>)
 #                                           one network per app (appnet-<slug>), created by the deployer
 #   app-host, worker, console, deployer ── [platform] ──► haproxy-1/2 (DNS: pg, pg-replica, redis)
@@ -269,11 +269,10 @@ x-proxy: &proxy
   user: '65534:65534'
   environment: &proxy-env
     PROXY_MAX_BODY_SIZE: ${PROXY_MAX_BODY_SIZE:-8MB}
-    # Host of the app-host (PUBLIC_URL); other hosts: console, deployed apps, or 404.
+    # Host of the app-host (PUBLIC_URL); other hosts: console (+ the MCP server's paths), deployed
+    # apps, or 404.
     PUBLIC_URL: ${PUBLIC_URL:-}
     CONSOLE_HOSTNAME: ${CONSOLE_HOSTNAME:-}
-    # Default mcp.<PLATFORM_BASE_DOMAIN>, as the mcp service itself.
-    MCP_HOSTNAME: ${MCP_HOSTNAME:-mcp.${PLATFORM_BASE_DOMAIN:-invalid}}
     APPS_NETWORK_POOL: ${APPS_NETWORK_POOL:-10.213.0.0/16}
     APPS_MAX_BODY_SIZE: ${APPS_MAX_BODY_SIZE:-16MB}
   volumes:
@@ -754,8 +753,6 @@ services:
       TOKEN_ENCRYPTION_KEYS: ${TOKEN_ENCRYPTION_KEYS:?TOKEN_ENCRYPTION_KEYS must be set in .env}
       PLATFORM_BASE_DOMAIN: ${PLATFORM_BASE_DOMAIN:-}
       CONSOLE_HOSTNAME: ${CONSOLE_HOSTNAME:-}
-      # Never routed to an app (same default as the mcp service).
-      MCP_HOSTNAME: ${MCP_HOSTNAME:-mcp.${PLATFORM_BASE_DOMAIN:-invalid}}
       # Role with CREATEDB CREATEROLE created by the cluster bootstrap (per-app databases).
       PG_PLATFORM_ADMIN_USER: platform_admin
       PG_PLATFORM_ADMIN_PASSWORD: ${PG_PLATFORM_ADMIN_PASSWORD:?PG_PLATFORM_ADMIN_PASSWORD must be set in .env}
@@ -860,8 +857,6 @@ services:
       CONSOLE_LOGIN_RATE_LIMIT_PER_MINUTE: ${CONSOLE_LOGIN_RATE_LIMIT_PER_MINUTE:-20}
       CONSOLE_PG_POOL_MAX: ${CONSOLE_PG_POOL_MAX:-3}
       MCP_GRANT_TTL_DAYS: ${MCP_GRANT_TTL_DAYS:-30}
-      # Never claimable by an app (same default as the mcp service).
-      MCP_HOSTNAME: ${MCP_HOSTNAME:-mcp.${PLATFORM_BASE_DOMAIN:-invalid}}
     volumes:
       - budget:/run/budget:ro
     tmpfs:
@@ -895,8 +890,11 @@ services:
 
   # ===========================================================================
   # Remote MCP server (src/mcp): lets the owner control the platform from claude.ai (custom
-  # connector). Public hostname MCP_HOSTNAME -> http://proxy:8080 -> mcp:3200; deliberately NOT
-  # behind Cloudflare Access (claude.ai's servers call it), so it authenticates everything itself:
+  # connector). Served on the console's host, under /mcp, /mcp/* and the two well-known documents
+  # /.well-known/oauth-authorization-server/mcp and /.well-known/oauth-protected-resource/mcp: the
+  # proxy sends those exact paths of CONSOLE_HOSTNAME to mcp:3200 (connector URL
+  # https://CONSOLE_HOSTNAME/mcp). Those paths only are left outside Cloudflare Access by a Bypass
+  # application (claude.ai's servers call them), so the service authenticates everything itself:
   # OAuth 2.1 (PKCE, DCR restricted to MCP_ALLOWED_REDIRECT_URIS) whose consent is given in the
   # console (Access + passkey); hashed, resource-bound bearer tokens; per-grant rate limits.
   # Like the console it never touches Docker: it reads the database and enqueues platform_jobs;
@@ -913,7 +911,7 @@ services:
       SERVICE_NAME: mcp
       LOG_LEVEL: ${LOG_LEVEL:-info}
       MCP_PORT: '3200'
-      MCP_HOSTNAME: ${MCP_HOSTNAME:-mcp.${PLATFORM_BASE_DOMAIN:-invalid}}
+      # The only Host the service answers; issuer and resource are https://CONSOLE_HOSTNAME/mcp.
       CONSOLE_HOSTNAME: ${CONSOLE_HOSTNAME:-}
       PUBLIC_URL: ${PUBLIC_URL:-}
       PLATFORM_BASE_DOMAIN: ${PLATFORM_BASE_DOMAIN:-}

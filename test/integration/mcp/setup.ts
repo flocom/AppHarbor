@@ -8,9 +8,17 @@ import { loadMcpEnv } from '../../../src/mcp/env.js';
 import { SoftAuthenticator } from '../../helpers/soft-authenticator.js';
 import { HOST, ORIGIN, setupConsole } from '../console/setup.js';
 
-export const MCP_HOST = 'mcp.example.com';
-export const MCP_ORIGIN = `https://${MCP_HOST}`;
-export const RESOURCE = `${MCP_ORIGIN}/mcp`;
+/** The MCP server lives under /mcp on the console's host (CONSOLE_HOSTNAME), like in production. */
+export const PUBLIC_URL = 'https://platform.apps.example.com';
+export const MCP_HOST = HOST;
+export const MCP_ORIGIN = ORIGIN;
+/** OAuth issuer (path issuer) and resource: both https://CONSOLE_HOSTNAME/mcp. */
+export const ISSUER = `${MCP_ORIGIN}/mcp`;
+export const RESOURCE = ISSUER;
+/** Prefix of the OAuth endpoints: https://CONSOLE_HOSTNAME/mcp/oauth. */
+export const OAUTH = `${ISSUER}/oauth`;
+export const ASM_URL = `${MCP_ORIGIN}/.well-known/oauth-authorization-server/mcp`;
+export const PRM_URL = `${MCP_ORIGIN}/.well-known/oauth-protected-resource/mcp`;
 export const CALLBACK = 'https://claude.ai/api/mcp/auth_callback';
 export const ADMIN = 'owner@example.com';
 export const GH_TOKEN = 'github_pat_' + 'A1b2'.repeat(15);
@@ -56,10 +64,9 @@ export async function setupMcp(overrides: Record<string, string> = {}) {
     const env = loadMcpEnv({
       NODE_ENV: 'test',
       LOG_LEVEL: 'silent',
-      MCP_HOSTNAME: MCP_HOST,
       CONSOLE_HOSTNAME: HOST,
       PLATFORM_BASE_DOMAIN: 'apps.example.com',
-      PUBLIC_URL: 'https://platform.apps.example.com',
+      PUBLIC_URL,
       DATABASE_URL: 'postgres://unused',
       REDIS_URL: 'redis://unused',
       TOKEN_ENCRYPTION_KEYS: `k1:${randomBytes(32).toString('base64')}`,
@@ -110,7 +117,7 @@ export async function setupMcp(overrides: Record<string, string> = {}) {
 
   /** Raw OAuth client (no SDK): register, authorize with PKCE, consent. */
   async function registerClient(redirect = CALLBACK) {
-    const r = await mcp.fetch(`${MCP_ORIGIN}/oauth/register`, {
+    const r = await mcp.fetch(`${OAUTH}/register`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ client_name: 'Claude', redirect_uris: [redirect] }),
@@ -121,7 +128,7 @@ export async function setupMcp(overrides: Record<string, string> = {}) {
   async function authorize(clientId: string, opts: { redirect?: string; resource?: string } = {}) {
     const verifier = randomBytes(32).toString('base64url');
     const state = randomBytes(8).toString('hex');
-    const u = new URL(`${MCP_ORIGIN}/oauth/authorize`);
+    const u = new URL(`${OAUTH}/authorize`);
     u.search = new URLSearchParams({
       response_type: 'code',
       client_id: clientId,
@@ -137,7 +144,7 @@ export async function setupMcp(overrides: Record<string, string> = {}) {
   }
 
   async function token(form: Record<string, string>) {
-    const r = await mcp.fetch(`${MCP_ORIGIN}/oauth/token`, {
+    const r = await mcp.fetch(`${OAUTH}/token`, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams(form).toString(),

@@ -2,8 +2,13 @@ import { z } from 'zod';
 
 /**
  * Environment of the remote MCP server (service `mcp`, src/cli/mcp.ts). The MCP server is an
- * OAuth 2.1 authorization server + resource server at https://MCP_HOSTNAME; its consent page and
- * its approvals live in the console (https://CONSOLE_HOSTNAME, behind Cloudflare Access + passkey).
+ * OAuth 2.1 authorization server + resource server on the console's host, under the /mcp prefix
+ * (https://CONSOLE_HOSTNAME/mcp, plus the two RFC 8414 / RFC 9728 well-known documents of that
+ * path), which the proxy routes to it and which a Cloudflare Access Bypass application leaves
+ * public. Its consent page and its approvals are console pages on the same host, which stay behind
+ * Cloudflare Access + passkey.
+ *
+ * MCP_HOSTNAME (the former dedicated hostname) is no longer read: a value left in .env is ignored.
  */
 const HOSTNAME_RE =
   /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
@@ -39,9 +44,10 @@ export const McpEnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
   MCP_PORT: z.coerce.number().int().min(1).max(65535).default(3200),
-  /** Public hostname of the MCP server, e.g. mcp.example.com (NOT behind Cloudflare Access). */
-  MCP_HOSTNAME: hostname('MCP_HOSTNAME'),
-  /** Console hostname: consent page and approvals (behind Cloudflare Access). */
+  /**
+   * Console hostname: the MCP server lives under https://CONSOLE_HOSTNAME/mcp (public paths), its
+   * consent page and approvals are console pages of the same host (behind Cloudflare Access).
+   */
   CONSOLE_HOSTNAME: hostname('CONSOLE_HOSTNAME'),
   PUBLIC_URL: z.preprocess((v) => (v === '' ? undefined : v), z.string().url().optional()),
   PLATFORM_BASE_DOMAIN: hostname('PLATFORM_BASE_DOMAIN'),
@@ -80,12 +86,14 @@ export const McpEnvSchema = z.object({
 });
 
 export type McpEnv = z.infer<typeof McpEnvSchema> & {
-  /** https://MCP_HOSTNAME: OAuth issuer and origin of every endpoint. */
-  issuer: string;
-  /** Canonical resource identifier (RFC 8707 / RFC 9728): https://MCP_HOSTNAME/mcp. */
-  resource: string;
-  /** https://CONSOLE_HOSTNAME */
+  /** CONSOLE_HOSTNAME (lowercase): the only Host header served. */
+  host: string;
+  /** https://CONSOLE_HOSTNAME: origin of every endpoint (shared with the console). */
   consoleOrigin: string;
+  /** OAuth issuer (RFC 8414 path issuer): https://CONSOLE_HOSTNAME/mcp. */
+  issuer: string;
+  /** Canonical resource identifier (RFC 8707 / RFC 9728): https://CONSOLE_HOSTNAME/mcp. */
+  resource: string;
   /** Loopback redirect URIs (any port) accepted: never in production. */
   allowLoopback: boolean;
 };
@@ -112,11 +120,8 @@ function validRedirect(uri: string): boolean {
 }
 
 export function loadMcpEnv(source: NodeJS.ProcessEnv = process.env): McpEnv {
-  // Default public hostname: mcp.<PLATFORM_BASE_DOMAIN> (same layout as scripts/init-env.sh).
-  const base = source.PLATFORM_BASE_DOMAIN?.trim();
-  const withDefaults =
-    !source.MCP_HOSTNAME?.trim() && base ? { ...source, MCP_HOSTNAME: `mcp.${base}` } : source;
-  const parsed = McpEnvSchema.safeParse(withDefaults);
+  // Unknown keys (e.g. a leftover MCP_HOSTNAME) are dropped by the schema.
+  const parsed = McpEnvSchema.safeParse(source);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
     throw new Error(`Invalid MCP environment: ${issues}`);
@@ -124,10 +129,6 @@ export function loadMcpEnv(source: NodeJS.ProcessEnv = process.env): McpEnv {
   const e = parsed.data;
   const prod = e.NODE_ENV === 'production';
   if (prod && e.GITHUB_API_BASE) throw new Error('GITHUB_API_BASE is refused when NODE_ENV=production');
-  if (e.MCP_HOSTNAME === e.CONSOLE_HOSTNAME)
-    throw new Error(
-      'MCP_HOSTNAME must differ from CONSOLE_HOSTNAME (the console is behind Cloudflare Access)',
-    );
   for (const uri of e.MCP_ALLOWED_REDIRECT_URIS)
     if (!validRedirect(uri)) throw new Error(`MCP_ALLOWED_REDIRECT_URIS: not an absolute https URL: ${uri}`);
   for (const o of e.MCP_ALLOWED_ORIGINS) {
@@ -139,12 +140,13 @@ export function loadMcpEnv(source: NodeJS.ProcessEnv = process.env): McpEnv {
     }
     if (!ok) throw new Error(`MCP_ALLOWED_ORIGINS: not an origin (scheme://host[:port]): ${o}`);
   }
-  const issuer = `https://${e.MCP_HOSTNAME}`;
+  const consoleOrigin = `https://${e.CONSOLE_HOSTNAME}`;
   return {
     ...e,
-    issuer,
-    resource: `${issuer}/mcp`,
-    consoleOrigin: `https://${e.CONSOLE_HOSTNAME}`,
+    host: e.CONSOLE_HOSTNAME,
+    consoleOrigin,
+    issuer: `${consoleOrigin}/mcp`,
+    resource: `${consoleOrigin}/mcp`,
     allowLoopback: !prod,
   };
 }
