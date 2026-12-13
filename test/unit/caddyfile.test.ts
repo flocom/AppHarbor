@@ -45,9 +45,9 @@ describe('Caddyfile (static)', () => {
   });
 
   it('routes exactly the MCP paths to mcp:3200, nothing broader', () => {
-    const matchers = [...code.matchAll(/^\s*@\w+ (?:not )?path (.+)$/gm)].map((m) =>
-      m[1]!.trim().split(/\s+/),
-    );
+    const matchers = [...code.matchAll(/^\s*@(\w+) (?:not )?path (.+)$/gm)]
+      .filter((m) => m[1] !== 'appharbor_route_probe')
+      .map((m) => m[2]!.trim().split(/\s+/));
     expect(matchers.length).toBeGreaterThanOrEqual(1);
     for (const m of matchers) expect(m).toEqual(MCP_PATHS);
     // A single upstream block for the MCP service, inside the console's site.
@@ -118,6 +118,17 @@ const get = async (port: number, host: string, path: string) => {
   const r = await raw(port, host, path);
   return { status: r.status, body: r.body };
 };
+
+describe('Caddyfile route probe', () => {
+  it('answers the route probe in the snippet every app site imports, before the app upstream', () => {
+    const start = code.indexOf('(appharbor_no_apps) {');
+    const snippet = code.slice(start, code.indexOf('\n}\n', start));
+    expect(snippet).toContain('@appharbor_route_probe path /.well-known/appharbor-route-probe');
+    expect(snippet).toContain('respond @appharbor_route_probe "appharbor-route-ok" 200');
+    const app = code.slice(code.indexOf('(appharbor_app) {'));
+    expect(app.indexOf('import appharbor_no_apps')).toBeLessThan(app.indexOf('reverse_proxy'));
+  });
+});
 
 describe.skipIf(!dockerOk())('Caddyfile (real Caddy)', () => {
   let dir = '';

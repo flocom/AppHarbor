@@ -998,7 +998,10 @@ deployment):
 - adds a tunnel ingress rule `<slug>.<domain>` → `http://proxy:8080` just before the catch-all,
   unless a rule already covers the host (exact, or a wildcard to the proxy). Every other rule and
   setting of the tunnel is kept as is; the read-modify-write runs under a PostgreSQL advisory lock
-  and is re-read to verify it;
+  and is re-read to verify it. When Cloudflare does not report the tunnel's configuration as
+  managed through the API (a locally-managed tunnel, for instance), it never writes it: it checks
+  instead that `https://<host>/.well-known/appharbor-route-probe` is answered by the platform's
+  proxy (an existing wildcard rule is enough) and reports how to fix the route otherwise;
 - **never touches what it did not create**: an existing record of the same name without its
   comment marks the app _conflict_ (shown on the app page, re-checked hourly), and so does an
   ingress rule for the host that routes elsewhere;

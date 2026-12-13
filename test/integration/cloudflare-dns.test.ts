@@ -31,8 +31,11 @@ const TARGET = `${FAKE_TUNNEL}.cfargotunnel.com`;
 let zoneId: string;
 const db = () => s.ctx.db;
 
-function newDns(opts: { envToken?: string | null; tunnel?: boolean } = {}) {
+function newDns(
+  opts: { envToken?: string | null; tunnel?: boolean; probeRoute?: (h: string) => Promise<boolean> } = {},
+) {
   return new DnsManager({
+    probeRoute: opts.probeRoute,
     db: db(),
     ring: s.ctx.ring,
     api: new CloudflareApi(globalThis.fetch.bind(globalThis), cf.url, { sleep: async () => undefined }),
@@ -135,6 +138,43 @@ describe('create', () => {
     expect(await dnsRow(app.id)).toMatchObject({ status: 'active', ingress_added: false });
     expect(cf.rules()).toHaveLength(2);
     cf.tunnel.config = before;
+  });
+
+  it('locally-managed tunnel: never writes the config; active when the host already reaches the proxy', async () => {
+    const before = { ...cf.tunnel };
+    const logStart = cf.log.length;
+    cf.tunnel.source = 'local';
+    try {
+      const probed: string[] = [];
+      let reachable = false;
+      const local = newDns({
+        probeRoute: async (h) => {
+          probed.push(h);
+          return reachable;
+        },
+      });
+      const app = await insertApp('localtun');
+      const version = cf.tunnel.version;
+      expect(await local.syncApp(app.id)).toBe('error');
+      const row = await dnsRow(app.id);
+      expect(row?.last_error).toContain('does not reach AppHarbor yet');
+      expect(row?.last_error).toContain('*.example.com');
+      expect(cf.recordsNamed('localtun.example.com')).toHaveLength(1);
+      reachable = true;
+      expect(await local.syncApp(app.id)).toBe('active');
+      expect(await dnsRow(app.id)).toMatchObject({
+        status: 'active',
+        ingress_added: false,
+        last_error: null,
+      });
+      expect(probed).toEqual(['localtun.example.com', 'localtun.example.com']);
+      expect(cf.tunnel.version).toBe(version);
+      expect(
+        cf.log.slice(logStart).some((l) => l.method === 'PUT' && l.path.includes('/configurations')),
+      ).toBe(false);
+    } finally {
+      cf.tunnel = before;
+    }
   });
 
   it('leaves apps outside the enabled zones alone (wildcard mode)', async () => {

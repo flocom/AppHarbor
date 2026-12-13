@@ -358,3 +358,22 @@ describe('CloudflareApi', () => {
     expect((await api.listZones(TOKEN)).map((z) => z.name)).toEqual(['z1.test', 'z2.test']);
   });
 });
+
+describe('probeRoute', () => {
+  const res = (status: number, body: string) => new Response(body, { status });
+  it('is true only for the exact probe answer', async () => {
+    const { probeRoute } = await import('../../src/platform/deployer/dns.js');
+    const urls: string[] = [];
+    const f = (answer: Response) =>
+      (async (u: string | URL | Request) => {
+        urls.push(String(u));
+        return answer;
+      }) as typeof fetch;
+    expect(await probeRoute('shop.example.com', f(res(200, 'appharbor-route-ok')))).toBe(true);
+    expect(urls[0]).toBe('https://shop.example.com/.well-known/appharbor-route-probe');
+    expect(await probeRoute('shop.example.com', f(res(200, '<html>an app</html>')))).toBe(false);
+    expect(await probeRoute('shop.example.com', f(res(404, 'appharbor-route-ok')))).toBe(false);
+    expect(await probeRoute('shop.example.com/x?', f(res(200, 'appharbor-route-ok')))).toBe(false);
+    expect(await probeRoute('localhost', f(res(200, 'appharbor-route-ok')))).toBe(false);
+  });
+});

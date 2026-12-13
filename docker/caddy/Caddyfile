@@ -61,6 +61,11 @@
 (appharbor_no_apps) {
 	@from_apps remote_ip {$APPS_NETWORK_POOL:10.213.0.0/16}
 	abort @from_apps
+	# Route probe: lets the deployer check that Cloudflare sends an app's hostname to this
+	# proxy (used when the tunnel's ingress rules cannot be read or edited through the API).
+	@appharbor_route_probe path /.well-known/appharbor-route-probe
+	header @appharbor_route_probe Cache-Control no-store
+	respond @appharbor_route_probe "appharbor-route-ok" 200
 }
 
 # One deployed app. Argument: "<container>:<port>" of its live container.

@@ -69,6 +69,8 @@ export interface DnsManagerDeps {
   log: Logger;
   config: DnsManagerConfig;
   now?: () => Date;
+  /** Checks that https://<hostname> reaches this platform's proxy (see probeRoute). */
+  probeRoute?: (hostname: string) => Promise<boolean>;
 }
 
 class DnsConflict extends Error {}
@@ -397,10 +399,15 @@ export class DnsManager {
     const api = this.deps.api;
     return this.withIngressLock(async () => {
       const cur = await api.getTunnelConfig(token, tunnel);
-      if (cur.source === 'local')
+      if (cur.source !== 'cloudflare') {
+        // The ingress rules are not managed through the API (locally-managed tunnel, or a
+        // configuration Cloudflare does not expose): never PUT one. The host is fine as long as an
+        // existing rule (typically a wildcard) already sends it to this platform's proxy.
+        if (await this.routed(app.hostname)) return false;
         throw new Error(
-          'the tunnel is configured locally (config.yml): add an ingress rule for the hostname (or a wildcard) by hand',
+          `${app.hostname} does not reach AppHarbor yet and the tunnel's ingress rules cannot be edited through the API (source: ${cur.source ?? 'unknown'}): add a public hostname *.${app.hostname.slice(app.hostname.indexOf('.') + 1)} -> http://proxy:8080 to the tunnel`,
         );
+      }
       const plan = planIngressAdd(cur.config ?? {}, app.hostname, this.service);
       if (plan.action === 'conflict') throw new DnsConflict(plan.reason);
       if (plan.action === 'covered') {
@@ -423,6 +430,14 @@ export class DnsManager {
       await this.audit('dns.ingress_added', { hostname: app.hostname, service: this.service }, app);
       return true;
     });
+  }
+
+  private async routed(hostname: string): Promise<boolean> {
+    try {
+      return await (this.deps.probeRoute ?? probeRoute)(hostname);
+    } catch {
+      return false;
+    }
   }
 
   /** Remove the tracked ingress rule of a hostname no live app uses. */
@@ -574,4 +589,24 @@ export class DnsManager {
       .execute();
     for (const o of orphans) await this.releaseIngress(token, tunnel, o.hostname, null);
   }
+}
+
+/**
+ * True when https://<hostname>/.well-known/appharbor-route-probe is answered by this platform's
+ * Caddy (docker/caddy/Caddyfile, snippet appharbor_no_apps). The hostname is an app hostname the
+ * platform validated (first-level subdomain of an enabled zone), never user-supplied free text.
+ */
+export async function probeRoute(hostname: string, fetchImpl: typeof fetch = fetch): Promise<boolean> {
+  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(hostname)) return false;
+  const res = await fetchImpl(`https://${hostname}/.well-known/appharbor-route-probe`, {
+    redirect: 'manual',
+    signal: AbortSignal.timeout(10_000),
+    headers: { 'cache-control': 'no-cache' },
+  });
+  if (res.status !== 200) {
+    await res.body?.cancel().catch(() => undefined);
+    return false;
+  }
+  const text = (await res.text()).slice(0, 64);
+  return text.trim() === 'appharbor-route-ok';
 }
